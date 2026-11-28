@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Usage:
-#   ./runners/sync.sh [options] "message"   Strip colab.ipynb outputs (default), commit @, push liheng
-#   ./runners/sync.sh [options] -s          Strip colab.ipynb outputs (default), squash @ into @-, push liheng
-#   ./runners/sync.sh [options]             Strip colab.ipynb outputs (default), push liheng
+#   ./runners/sync.sh [options] "message"   Strip colab.ipynb outputs (default), commit @, push final
+#   ./runners/sync.sh [options] -s          Strip colab.ipynb outputs (default), squash @ into @-, push final
+#   ./runners/sync.sh [options]             Strip colab.ipynb outputs (default), push final
 #
 # Options:
 #   -k, --keep-outputs    Keep runners/colab.ipynb cell outputs & execution counts
@@ -127,15 +127,15 @@ if [[ "$SQUASH" -eq 1 ]]; then
     if [[ "$(jj log -r @ --no-graph -T 'empty')" == "false" ]]; then
         jj squash -u
     fi
-    jj bookmark set liheng -r @-
+    jj bookmark set final -r @-
 elif [[ ${#MSG_PARTS[@]} -gt 0 ]]; then
     jj commit -m "${MSG_PARTS[*]}"
-    jj bookmark set liheng -r @-
+    jj bookmark set final -r @-
 elif [[ "$(jj log -r @ --no-graph -T 'empty')" == "false" ]]; then
     echo 'error: @ has uncommitted changes; pass "./runners/sync.sh \"msg\"" or "./runners/sync.sh -s"' >&2
     exit 1
-elif [[ -n "$(jj log -r 'liheng..@-' --no-graph -T 'commit_id' 2>/dev/null || true)" ]]; then
-    jj bookmark set liheng -r @-
+elif [[ -n "$(jj log -r 'final..@-' --no-graph -T 'commit_id' 2>/dev/null || true)" ]]; then
+    jj bookmark set final -r @-
 fi
 
-jj git push --bookmark liheng
+jj git push --bookmark final
