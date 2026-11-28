@@ -152,11 +152,12 @@ def test_colab_notebook_contract() -> None:
         "clone-install",
         "env-setup",
         "smoke-test",
-        "prepare-s3d",
-        "train-s3d",
-        "eval-s3d",
-        "gcs-backup",
+        "step1-zeroshot-eval",
+        "step2-prep",
+        "step2-train",
+        "step2-eval",
     ]
+    assert "gcs-backup" not in cells_by_id
     cell_ids = [c.get("id") for c in cells]
     for cid in expected_order:
         assert cid in cells_by_id, f"Missing cell {cid!r}"
@@ -183,9 +184,13 @@ def test_colab_notebook_contract() -> None:
                     for kw in node.keywords:
                         if kw.arg is not None:
                             assert kw.arg in init_session_params, f"Unknown init_session kwarg: {kw.arg}"
-            elif isinstance(node.func.value, ast.Name) and node.func.value.id == "SESSION":
+            elif isinstance(node.func.value, ast.Name) and node.func.value.id in (
+                "SESSION",
+                "SESSION_STEP1",
+                "SESSION_STEP2",
+            ):
                 assert hasattr(pipeline.PipelineSession, attr), f"PipelineSession.{attr} does not exist"
-    assert init_calls == 1
+    assert init_calls == 2
 
 
 def test_sync_sh_strips_outputs_by_default_and_supports_keep_outputs(tmp_path: Path) -> None:
@@ -1581,3 +1586,97 @@ def test_interactive_stdout_and_run_live_colab_stream_without_duplicate_progress
     assert "[progress]" not in joined
     log_text = Path(paths["log_path"]).read_text(encoding="utf-8")
     assert "step 2/2" in log_text
+
+
+def test_sam3_pipeline_profile_preset_gcs_cache_and_checkpoint_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from runners import run_vm
+    from scenealigner.sam3 import S3D_INDOOR_CONCEPTS, S3D_STRUCTURAL_CONCEPTS, sam3_cache_preset_key
+
+    assert pipeline.compute_prep_profile("sam3", False, False) == "photo-sam3"
+    assert pipeline.compute_prep_profile("sam3", False, True) == "photo-sam3_struct"
+
+    args_in = pipeline.parse_args(["--photo-sem-source", "sam3", "--no-gcs"])
+    args_st = pipeline.parse_args(["--photo-sem-source", "sam3", "--structural-photo-semantics", "--no-gcs"])
+    assert pipeline._sam3_preset_key_for_args(args_in) == sam3_cache_preset_key(S3D_INDOOR_CONCEPTS)
+    assert pipeline._sam3_preset_key_for_args(args_st) == sam3_cache_preset_key(S3D_STRUCTURAL_CONCEPTS)
+
+    # run_vm._resolve_eval_checkpoint_dir preserves gs:// URIs verbatim
+    assert run_vm._resolve_eval_checkpoint_dir("gs://scenealigner/runs/milestone", str(tmp_path)) == "gs://scenealigner/runs/milestone"
+
+    # pipeline._resolve_eval_checkpoint_dir downloads gs:// artifacts locally
+    paths = pipeline.build_workspace_paths(str(tmp_path), "step1_test", "photo-sam3")
+    lw = pipeline._CleanLogWriter(paths["log_path"], echo_to_stdout=False)
+    try:
+        monkeypatch.setattr(pipeline, "gcs_exists", lambda uri: uri.endswith(("adapter_config.json", "adapter_model.safetensors", "semantic_adapter.pt")))
+
+        def _fake_cp(src: str, dst: str, *, check: bool = True) -> bool:
+            Path(dst).write_bytes(b"ok")
+            return True
+
+        monkeypatch.setattr(pipeline, "gcs_cp", _fake_cp)
+        resolved = pipeline._resolve_eval_checkpoint_dir("gs://scenealigner/runs/milestone", paths, lw)
+        assert Path(resolved, "adapter_config.json").exists()
+        assert Path(resolved, "adapter_model.safetensors").exists()
+        assert Path(resolved, "semantic_adapter.pt").exists()
+    finally:
+        lw.close()
+
+    # is_run_completed checks manifest status without touching ACTIVE_RUN, and respects env GCS_BACKUP_URI=""
+    run_id = "s3d_photo-sam3_zeroshot_gt-adapter"
+    manifest_dir = tmp_path / "runs" / run_id
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "run_manifest.json").write_text(json.dumps({"run_id": run_id, "status": "completed"}))
+    assert pipeline.is_run_completed(run_id, str(tmp_path), no_gcs=True) is True
+    assert not (tmp_path / "runs" / "ACTIVE_RUN").exists()
+    monkeypatch.setenv("GCS_BACKUP_URI", "")
+    assert pipeline._resolve_gcs_uri(str(tmp_path)) == ""
+    assert pipeline.is_run_completed("nonexistent_run", str(tmp_path)) is False
+
+    # SAM3 GCS archive: train scenes must NOT count as eval scenes or be archived into eval tar
+    import tarfile
+
+    preset_key = pipeline._sam3_preset_key_for_args(args_in)
+    for train_idx in range(260):
+        tr_dir = Path(paths["s3d_sam3_cache"]) / preset_key / f"scene_{train_idx:05d}"
+        tr_dir.mkdir(parents=True, exist_ok=True)
+        (tr_dir / "view.png").write_bytes(b"t")
+    test_dir = Path(paths["s3d_sam3_cache"]) / preset_key / "scene_03250"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    (test_dir / "view.png").write_bytes(b"e")
+
+    lw2 = pipeline._CleanLogWriter(paths["log_path"], echo_to_stdout=False)
+    try:
+        uploaded: list[Path] = []
+        monkeypatch.setattr(pipeline, "gcs_exists", lambda uri: True)
+        monkeypatch.setattr(pipeline, "gcs_rm", lambda uri, *, check=False: True)
+
+        def _fake_upload(src: str, dst: str, *, check: bool = True) -> bool:
+            saved = tmp_path / "uploaded_sam3.tar"
+            shutil.copy2(src, saved)
+            uploaded.append(saved)
+            return True
+
+        monkeypatch.setattr(pipeline, "gcs_cp", _fake_upload)
+        pipeline.archive_eval_sam3_cache(args_in, paths, "gs://bucket", lw2, overwrite=False)
+        assert uploaded == []
+        pipeline.archive_eval_sam3_cache(args_in, paths, "gs://bucket", lw2, overwrite=True)
+        assert len(uploaded) == 1
+        with tarfile.open(uploaded[0], "r") as tf:
+            names = tf.getnames()
+            assert all("scene_03250" in n for n in names)
+
+        # Even with 260 train scenes present locally, restore_eval_sam3_cache still restores test tar!
+        restored: list[str] = []
+
+        def _fake_download(src: str, dst: str, *, check: bool = True) -> bool:
+            restored.append(src)
+            shutil.copy2(uploaded[0], dst)
+            return True
+
+        monkeypatch.setattr(pipeline, "gcs_cp", _fake_download)
+        pipeline.restore_eval_sam3_cache(args_in, paths, "gs://bucket", lw2)
+        assert len(restored) == 1
+    finally:
+        lw2.close()

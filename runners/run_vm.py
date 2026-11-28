@@ -22,6 +22,8 @@ from runners import pipeline
 def _resolve_eval_checkpoint_dir(raw_val: str | None, orig_cwd: str) -> str | None:
     if not raw_val:
         return None
+    if raw_val.startswith("gs://"):
+        return raw_val
     expanded = os.path.expanduser(raw_val)
     if os.path.isabs(expanded):
         return os.path.abspath(expanded)

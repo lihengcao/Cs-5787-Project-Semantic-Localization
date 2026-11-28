@@ -36,13 +36,32 @@ REPO_DIR = os.path.dirname(RUNNERS_DIR)
 
 DEFAULT_GCS_BACKUP_URI = "gs://scenealigner"
 METRICS_ORDER = ("Pos@0.1m", "Pos@0.5m", "Pos@1.0m", "Ang&Pos@(30,1m)")
-PHOTO_SEM_SOURCE_CHOICES = ("gt", "none")
+PHOTO_SEM_SOURCE_CHOICES = ("gt", "sam3", "none")
 SEM_MODE_CHOICES = ("none", "uniform", "consensus")
 STAGE_CHOICES = ("smoke", "prep", "train", "eval", "backup")
 TRAIN_VALID_CHUNKS = tuple(c for c in range(15) if c != 8)
 TEST_SCENE_RANGE = range(3250, 3500)
 TEST_SCENES_TAR = "test_scenes_3250_3500.tar"
 RECON_CACHE_PREFIX = "s3d_eval/recon_cache_pi3_orig"
+SAM3_CACHE_PREFIX = "s3d_eval/sam3_cache"
+DEFAULT_SAM3_MODEL = "facebook/sam3"
+DEFAULT_SAM3_SCORE_THR = 0.3
+DEFAULT_SAM3_MASK_THR = 0.5
+_SAM3_INDOOR_CONCEPTS = (
+    "wall",
+    "door",
+    "window",
+    "cabinet",
+    "bed",
+    "sofa",
+    "table",
+    "chair",
+    "curtain",
+    "sink",
+    "toilet",
+    "bathtub",
+)
+_SAM3_STRUCTURAL_CONCEPTS = ("wall", "door", "window")
 RECON_CACHE_SHARDS = tuple((s, s + 50) for s in range(3250, 3500, 50))
 MIN_RECON_CACHE_FREE_BYTES = 22 * 1024**3
 VIEW_PATTERNS = [
@@ -288,6 +307,14 @@ def compute_run_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
         "chunks": chunks if ("train" in args.stages or "prep" in args.stages) else None,
         "eval_checkpoint_dir": args.eval_checkpoint_dir,
         "tag": getattr(args, "tag", None) or None,
+        **(
+            {
+                "sam3_model": str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
+                "sam3_score_thr": float(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)),
+            }
+            if str(args.photo_sem_source) == "sam3"
+            else {}
+        ),
     }
 
 
@@ -545,6 +572,8 @@ def build_workspace_paths(
         "s3d_data_root": s3d_data_root,
         "s3d_data": os.path.join(s3d_data_root, prep_profile),
         "s3d_recon_cache": os.path.join(ws, "s3d_recon_cache"),
+        "s3d_sam3_cache": os.path.join(ws, "s3d_sam3_cache"),
+        "eval_ckpts": os.path.join(ws, "eval_ckpts"),
         "runs_dir": runs_dir,
         "active_run_file": os.path.join(runs_dir, "ACTIVE_RUN"),
         "index_jsonl": os.path.join(runs_dir, "INDEX.jsonl"),
@@ -977,7 +1006,8 @@ def _sync_env_with_gcs(env_file: str, gcs_uri: str) -> None:
         return
     gcs_env = f"{gcs_uri.rstrip('/')}/config/.env"
     local_env = _parse_env_file(env_file)
-    if not local_env.get("S3D_BASE_URL", "").strip() and gcs_exists(gcs_env):
+    missing_needed = not local_env.get("S3D_BASE_URL", "").strip() or not local_env.get("HF_TOKEN", "").strip()
+    if missing_needed and gcs_exists(gcs_env):
         text = _gcs_read_text(gcs_env)
         if text:
             for raw in text.splitlines():
@@ -1016,6 +1046,29 @@ def _upload_env_if_needed(
     gcs_cp(env_file, gcs_env, check=False)
 
 
+def _resolve_gcs_uri(
+    workspace: str,
+    *,
+    gcs_uri: str | None = None,
+    no_gcs: bool = False,
+) -> str:
+    """Resolve effective GCS backup URI from explicit args, process env, workspace .env, repo .env, or default."""
+    if no_gcs:
+        return ""
+    if gcs_uri is not None:
+        return _normalize_gcs_uri(gcs_uri)
+    if "GCS_BACKUP_URI" in os.environ:
+        return _normalize_gcs_uri(os.environ["GCS_BACKUP_URI"])
+    ws = os.path.abspath(os.path.expanduser(workspace))
+    local_env = _parse_env_file(os.path.join(ws, ".env"))
+    if "GCS_BACKUP_URI" in local_env:
+        return _normalize_gcs_uri(local_env["GCS_BACKUP_URI"])
+    repo_env = _parse_env_file(os.path.join(REPO_DIR, ".env"))
+    if "GCS_BACKUP_URI" in repo_env:
+        return _normalize_gcs_uri(repo_env["GCS_BACKUP_URI"])
+    return DEFAULT_GCS_BACKUP_URI
+
+
 def resolve_config(
     args: argparse.Namespace,
     paths: dict[str, str],
@@ -1025,20 +1078,12 @@ def resolve_config(
     env_file = paths["env_file"]
     had_proc_s3d = bool(os.environ.get("S3D_BASE_URL", "").strip())
     pre_local_env = _parse_env_file(env_file)
-    repo_env = _parse_env_file(os.path.join(REPO_DIR, ".env"))
 
-    if args.no_gcs:
-        gcs_uri = ""
-    elif args.gcs_uri is not None:
-        gcs_uri = _normalize_gcs_uri(args.gcs_uri)
-    elif os.environ.get("GCS_BACKUP_URI", "").strip():
-        gcs_uri = _normalize_gcs_uri(os.environ["GCS_BACKUP_URI"])
-    elif "GCS_BACKUP_URI" in pre_local_env:
-        gcs_uri = _normalize_gcs_uri(pre_local_env["GCS_BACKUP_URI"])
-    elif "GCS_BACKUP_URI" in repo_env:
-        gcs_uri = _normalize_gcs_uri(repo_env["GCS_BACKUP_URI"])
-    else:
-        gcs_uri = DEFAULT_GCS_BACKUP_URI
+    gcs_uri = _resolve_gcs_uri(
+        paths["workspace"],
+        gcs_uri=args.gcs_uri,
+        no_gcs=bool(args.no_gcs),
+    )
     os.environ["GCS_BACKUP_URI"] = gcs_uri
 
     if verify_gcp_auth and gcs_uri:
@@ -1191,7 +1236,7 @@ def resolve_run_id(args: argparse.Namespace, workspace: str, gcs_uri: str) -> tu
         resumed = bool(manifest is not None and manifest.get("status") == "in_progress")
         return cleaned, resumed
 
-    track_active = "train" in args.stages or "eval" in args.stages
+    track_active = bool(getattr(args, "track_active_run", True)) and ("train" in args.stages or "eval" in args.stages)
     if track_active and not getattr(args, "new_run", False):
         active_path = os.path.join(workspace, "runs", "ACTIVE_RUN")
         local_id = ""
@@ -1326,7 +1371,7 @@ def init_run_manifest(
         "config_fingerprint": compute_run_fingerprint(args),
     }
     _atomic_write_text(paths["manifest_json"], json.dumps(manifest, indent=2) + "\n")
-    track_active = "train" in args.stages or "eval" in args.stages
+    track_active = bool(getattr(args, "track_active_run", True)) and ("train" in args.stages or "eval" in args.stages)
     gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
     if track_active:
         _atomic_write_text(paths["active_run_file"], f"{run_id}\n")
@@ -1924,6 +1969,183 @@ def restore_eval_recon_cache(paths: dict[str, str], gcs_uri: str, log_writer: _C
                 os.remove(local_tar)
 
 
+def _sam3_preset_key_for_args(args: argparse.Namespace) -> str:
+    """Compute canonical SAM 3 cache preset key matching scenealigner.sam3.sam3_cache_preset_key."""
+    structural = bool(getattr(args, "structural_photo_semantics", False))
+    concepts = list(_SAM3_STRUCTURAL_CONCEPTS if structural else _SAM3_INDOOR_CONCEPTS)
+    prefix = "struct3" if structural else "indoor12"
+    model = str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL))
+    score_thr = round(float(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)), 4)
+    payload = json.dumps(
+        {
+            "concepts": concepts,
+            "model": model,
+            "score_thr": score_thr,
+            "mask_thr": round(DEFAULT_SAM3_MASK_THR, 4),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}_{digest}"
+
+
+def _prepare_eval_sam3_cache(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    cfg: dict[str, str],
+    log_writer: _CleanLogWriter,
+) -> tuple[bool, str]:
+    use_sam3_cache = bool(getattr(args, "use_sam3_cache", True)) and str(args.photo_sem_source) == "sam3"
+    sam3_cache_dir = paths["s3d_sam3_cache"]
+    gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
+    if use_sam3_cache and gcs_uri:
+        restore_eval_sam3_cache(args, paths, gcs_uri, log_writer)
+    return use_sam3_cache, sam3_cache_dir
+
+
+def _count_nonempty_test_scene_dirs(root_dir: str) -> int:
+    if not os.path.isdir(root_dir):
+        return 0
+    return sum(
+        1
+        for s in TEST_SCENE_RANGE
+        if os.path.isdir(sdir := os.path.join(root_dir, f"scene_{s:05d}")) and any(os.scandir(sdir))
+    )
+
+
+def restore_eval_sam3_cache(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    gcs_uri: str,
+    log_writer: _CleanLogWriter,
+) -> None:
+    if not gcs_uri or str(args.photo_sem_source) != "sam3":
+        return
+    base = gcs_uri.rstrip("/")
+    preset_key = _sam3_preset_key_for_args(args)
+    preset_dir = os.path.join(paths["s3d_sam3_cache"], preset_key)
+    if _count_nonempty_test_scene_dirs(preset_dir) >= len(TEST_SCENE_RANGE):
+        return
+    gcs_tar = f"{base}/{SAM3_CACHE_PREFIX}/{preset_key}.tar"
+    if not gcs_exists(gcs_tar):
+        return
+    os.makedirs(paths["s3d_sam3_cache"], exist_ok=True)
+    local_tar = os.path.join(paths["workspace"], f"sam3_{preset_key}.tar")
+    try:
+        log_writer.log_line(f"Restoring eval SAM 3 cache {preset_key}.tar from GCS...")
+        gcs_cp(gcs_tar, local_tar, check=True)
+        _safe_extract_tar(local_tar, paths["s3d_sam3_cache"])
+    except (tarfile.TarError, subprocess.CalledProcessError, OSError, EOFError, ValueError) as exc:
+        log_writer.log_line(
+            f"[warn] Corrupt or unreadable SAM 3 cache archive {gcs_tar} ({exc}); removing broken remote archive."
+        )
+        gcs_rm(gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def archive_eval_sam3_cache(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    gcs_uri: str,
+    log_writer: _CleanLogWriter,
+    *,
+    overwrite: bool = False,
+) -> None:
+    if not gcs_uri or str(args.photo_sem_source) != "sam3":
+        return
+    base = gcs_uri.rstrip("/")
+    preset_key = _sam3_preset_key_for_args(args)
+    preset_dir = os.path.join(paths["s3d_sam3_cache"], preset_key)
+    if _count_nonempty_test_scene_dirs(preset_dir) == 0:
+        return
+    gcs_tar = f"{base}/{SAM3_CACHE_PREFIX}/{preset_key}.tar"
+    if not overwrite and gcs_exists(gcs_tar):
+        return
+    local_tar = os.path.join(paths["workspace"], f"sam3_{preset_key}.tar")
+    try:
+        log_writer.log_line(f"Uploading eval SAM 3 cache {preset_key}.tar -> {gcs_tar}...")
+        with tarfile.open(local_tar, "w") as tf:
+            for s in TEST_SCENE_RANGE:
+                sid = f"scene_{s:05d}"
+                sdir = os.path.join(preset_dir, sid)
+                if os.path.isdir(sdir) and any(os.scandir(sdir)):
+                    tf.add(sdir, arcname=f"{preset_key}/{sid}")
+        gcs_cp(local_tar, gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def _resolve_eval_checkpoint_dir(
+    ckpt_ref: str,
+    paths: dict[str, str],
+    log_writer: _CleanLogWriter,
+) -> str:
+    """Resolve local/HF checkpoint dir or atomically download gs:// run checkpoint artifacts locally."""
+    if not ckpt_ref.startswith("gs://"):
+        return ckpt_ref
+    remote_dir = ckpt_ref.rstrip("/")
+    slug = hashlib.sha256(remote_dir.encode("utf-8")).hexdigest()[:12]
+    local_dir = os.path.join(paths["eval_ckpts"], slug)
+    os.makedirs(local_dir, exist_ok=True)
+    log_writer.log_line(f"Materializing eval checkpoint from {remote_dir} -> {local_dir}...")
+    for fname in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "semantic_adapter.pt"):
+        dst = os.path.join(local_dir, fname)
+        if _is_nonempty_file(dst):
+            continue
+        remote_file = f"{remote_dir}/{fname}"
+        if not gcs_exists(remote_file):
+            continue
+        tmp_dst = f"{dst}.tmp.{os.getpid()}"
+        try:
+            if gcs_cp(remote_file, tmp_dst, check=False) and _is_nonempty_file(tmp_dst):
+                os.replace(tmp_dst, dst)
+        finally:
+            if os.path.exists(tmp_dst):
+                os.remove(tmp_dst)
+    has_config = _is_nonempty_file(os.path.join(local_dir, "adapter_config.json"))
+    has_weights = _is_nonempty_file(os.path.join(local_dir, "adapter_model.safetensors")) or _is_nonempty_file(
+        os.path.join(local_dir, "adapter_model.bin")
+    )
+    if not (has_config and has_weights):
+        raise RuntimeError(f"Failed to download valid LoRA checkpoint artifacts from {remote_dir}")
+    return local_dir
+
+
+def is_run_completed(
+    run_id: str,
+    workspace: str,
+    *,
+    gcs_uri: str | None = None,
+    no_gcs: bool = False,
+) -> bool:
+    """Check whether run_id has status == 'completed' locally or in GCS without touching ACTIVE_RUN."""
+    ws = os.path.abspath(os.path.expanduser(workspace))
+    local_manifest = os.path.join(ws, "runs", run_id, "run_manifest.json")
+    if os.path.isfile(local_manifest):
+        try:
+            with open(local_manifest, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("status") == "completed":
+                return True
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    eff_gcs = _resolve_gcs_uri(ws, gcs_uri=gcs_uri, no_gcs=no_gcs)
+    if not eff_gcs:
+        return False
+    raw = _gcs_read_text(f"{eff_gcs}/runs/{run_id}/run_manifest.json")
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+        return isinstance(data, dict) and data.get("status") == "completed"
+    except (json.JSONDecodeError, ValueError):
+        return False
+
+
 def archive_eval_recon_cache(paths: dict[str, str], gcs_uri: str, log_writer: _CleanLogWriter) -> None:
     if not gcs_uri:
         return
@@ -2051,6 +2273,7 @@ def run_prep_stage(
             )
 
         for s_start, s_end in pending:
+            use_sam3_cache = bool(getattr(args, "use_sam3_cache", True)) and args.photo_sem_source == "sam3"
             cmd = [
                 sys.executable,
                 os.path.join(REPO_DIR, "prepare_s3d.py"),
@@ -2066,6 +2289,17 @@ def run_prep_stage(
                 "--resume",
                 *(["--include_rooms"] if args.include_rooms else []),
                 *(["--structural_photo_semantics"] if args.structural_photo_semantics else []),
+                *(
+                    [
+                        "--sam3_model",
+                        str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
+                        "--sam3_score_thr",
+                        str(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)),
+                        *(["--sam3_cache", paths["s3d_sam3_cache"]] if use_sam3_cache else []),
+                    ]
+                    if args.photo_sem_source == "sam3"
+                    else []
+                ),
             ]
             run_live(cmd, log_writer)
             if cfg["gcs_backup_uri"]:
@@ -2341,11 +2575,27 @@ def _inter_eval_meta(args: argparse.Namespace, epoch: int, inter_scenes: int) ->
         "photo_sem_source": str(args.photo_sem_source),
         "include_rooms": bool(args.include_rooms),
         "structural_photo_semantics": bool(args.structural_photo_semantics),
+        **(
+            {
+                "sam3_model": str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
+                "sam3_score_thr": float(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)),
+            }
+            if str(args.photo_sem_source) == "sam3"
+            else {}
+        ),
     }
 
 
 def _meta_matches_eval_config(meta: dict[str, Any], expected: dict[str, Any]) -> bool:
-    keys = ("max_scenes", "init_lora", "photo_sem_source", "include_rooms", "structural_photo_semantics")
+    keys = (
+        "max_scenes",
+        "init_lora",
+        "photo_sem_source",
+        "include_rooms",
+        "structural_photo_semantics",
+        "sam3_model",
+        "sam3_score_thr",
+    )
     return all(meta.get(k) == expected.get(k) for k in keys)
 
 
@@ -2405,6 +2655,8 @@ def _build_eval_cmd(
     recon_cache_dir: str,
     sync_uri: str,
     max_scenes: int | None = None,
+    use_sam3_cache: bool = False,
+    sam3_cache_dir: str | None = None,
 ) -> list[str]:
     return [
         sys.executable,
@@ -2424,6 +2676,17 @@ def _build_eval_cmd(
         *(["--recon_cache", recon_cache_dir] if use_recon_cache else []),
         *(["--include_rooms"] if args.include_rooms else []),
         *(["--structural_photo_semantics"] if args.structural_photo_semantics else []),
+        *(
+            [
+                "--sam3_model",
+                str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
+                "--sam3_score_thr",
+                str(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)),
+                *(["--sam3_cache", sam3_cache_dir] if use_sam3_cache and sam3_cache_dir else []),
+            ]
+            if args.photo_sem_source == "sam3"
+            else []
+        ),
         *(["--sync_gcs_uri", sync_uri] if sync_uri else []),
     ]
 
@@ -2494,6 +2757,7 @@ def _run_inter_epoch_eval(
         )
         ensure_eval_test_scenes(args, paths, cfg, log_writer)
         use_recon_cache, recon_cache_dir = _prepare_eval_recon_cache(args, paths, cfg, log_writer)
+        use_sam3_cache, sam3_cache_dir = _prepare_eval_sam3_cache(args, paths, cfg, log_writer)
         epoch_sync_uri = f"{gcs_uri}/runs/{run_id}/epochs/epoch_{epoch:02d}" if gcs_uri else ""
         eval_cmd = _build_eval_cmd(
             args,
@@ -2505,12 +2769,16 @@ def _run_inter_epoch_eval(
             recon_cache_dir=recon_cache_dir,
             sync_uri=epoch_sync_uri,
             max_scenes=inter_scenes,
+            use_sam3_cache=use_sam3_cache,
+            sam3_cache_dir=sam3_cache_dir,
         )
         try:
             run_live(eval_cmd, log_writer)
         finally:
             if use_recon_cache and gcs_uri:
                 archive_eval_recon_cache(paths, gcs_uri, log_writer)
+            if use_sam3_cache and gcs_uri:
+                archive_eval_sam3_cache(args, paths, gcs_uri, log_writer)
 
     epoch_metrics: dict[str, dict[str, float]] = {}
     for m in eval_modes:
@@ -2554,13 +2822,14 @@ def run_eval_stage(
 ) -> list[str]:
     run_out = paths["run_out"]
     run_id = os.path.basename(run_out)
-    ckpt_dir = args.eval_checkpoint_dir or run_out
+    raw_ckpt_dir = args.eval_checkpoint_dir or run_out
     gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
     sync_uri = f"{gcs_uri}/runs/{run_id}" if gcs_uri else ""
 
-    if gcs_uri and ckpt_dir == run_out:
+    if gcs_uri and raw_ckpt_dir == run_out:
         restore_run_from_gcs(paths, gcs_uri, allow_log_overwrite=False)
 
+    ckpt_dir = _resolve_eval_checkpoint_dir(raw_ckpt_dir, paths, log_writer)
     eval_modes = _resolve_eval_modes(args, ckpt_dir)
     log_writer.log_line(
         f"=== Stage: eval (checkpoint={ckpt_dir}, modes={eval_modes}, photo_sem={args.photo_sem_source}) ==="
@@ -2569,6 +2838,7 @@ def run_eval_stage(
     ensure_eval_test_scenes(args, paths, cfg, log_writer)
 
     use_recon_cache, recon_cache_dir = _prepare_eval_recon_cache(args, paths, cfg, log_writer)
+    use_sam3_cache, sam3_cache_dir = _prepare_eval_sam3_cache(args, paths, cfg, log_writer)
     eval_cmd = _build_eval_cmd(
         args,
         paths,
@@ -2578,12 +2848,18 @@ def run_eval_stage(
         use_recon_cache=use_recon_cache,
         recon_cache_dir=recon_cache_dir,
         sync_uri=sync_uri,
+        use_sam3_cache=use_sam3_cache,
+        sam3_cache_dir=sam3_cache_dir,
     )
+    eval_succeeded = False
     try:
         run_live(eval_cmd, log_writer)
+        eval_succeeded = True
     finally:
         if use_recon_cache and gcs_uri:
             archive_eval_recon_cache(paths, gcs_uri, log_writer)
+        if use_sam3_cache and gcs_uri:
+            archive_eval_sam3_cache(args, paths, gcs_uri, log_writer, overwrite=eval_succeeded)
     return eval_modes
 
 
@@ -2607,6 +2883,8 @@ def run_backup_stage(
         archive_eval_test_scenes(paths, gcs_uri, log_writer)
     if bool(getattr(args, "use_recon_cache", True)):
         archive_eval_recon_cache(paths, gcs_uri, log_writer)
+    if bool(getattr(args, "use_sam3_cache", True)) and args.photo_sem_source == "sam3":
+        archive_eval_sam3_cache(args, paths, gcs_uri, log_writer, overwrite=True)
     run_id = os.path.basename(paths["run_out"])
     gcs_rsync(paths["run_out"], f"{gcs_uri}/runs/{run_id}", check=True)
 
@@ -2784,6 +3062,15 @@ def write_final_results(
             "include_rooms": args.include_rooms,
             "structural_photo_semantics": args.structural_photo_semantics,
             "use_recon_cache": bool(getattr(args, "use_recon_cache", True)),
+            **(
+                {
+                    "use_sam3_cache": bool(getattr(args, "use_sam3_cache", True)),
+                    "sam3_model": str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
+                    "sam3_score_thr": float(getattr(args, "sam3_score_thr", DEFAULT_SAM3_SCORE_THR)),
+                }
+                if str(args.photo_sem_source) == "sam3"
+                else {}
+            ),
             "eval_every_epochs": int(getattr(args, "eval_every_epochs", 1)),
             "inter_eval_scenes": int(getattr(args, "inter_eval_scenes", 50)),
             "gcs_backup_uri": f"{gcs_uri}/runs/{run_id}" if gcs_uri else None,
@@ -2879,7 +3166,7 @@ def write_final_results(
     }
     _atomic_write_text(paths["manifest_json"], json.dumps(manifest, indent=2) + "\n")
 
-    track_active = "train" in args.stages or "eval" in args.stages
+    track_active = bool(getattr(args, "track_active_run", True)) and ("train" in args.stages or "eval" in args.stages)
     should_sync_gcs = bool(gcs_uri and any(s in args.stages for s in ("train", "eval", "backup")))
 
     if track_active:
@@ -2955,6 +3242,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="explicit run ID (default: timestamped ID, auto-resuming matching incomplete runs)",
     )
     parser.add_argument("--new-run", action="store_true", help="ignore ACTIVE_RUN and mint a fresh timestamped run ID")
+    parser.add_argument("--no-track-active-run", dest="track_active_run", action="store_false", default=True)
     parser.add_argument("--tag", default=None, help="optional short tag appended to auto-generated run ID slug")
     parser.add_argument(
         "--gcs-uri",
@@ -2993,6 +3281,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--recon-cache", dest="use_recon_cache", action="store_true", default=True)
     parser.add_argument("--no-recon-cache", dest="use_recon_cache", action="store_false")
+    parser.add_argument("--sam3-cache", dest="use_sam3_cache", action="store_true", default=True)
+    parser.add_argument("--no-sam3-cache", dest="use_sam3_cache", action="store_false")
+    parser.add_argument("--sam3-model", default=DEFAULT_SAM3_MODEL)
+    parser.add_argument("--sam3-score-thr", type=float, default=DEFAULT_SAM3_SCORE_THR)
     parser.add_argument("--include-rooms", action="store_true")
     parser.add_argument("--structural-photo-semantics", action="store_true")
     parser.add_argument("--keep-zips", action="store_true", help="keep Structured3D .zip archives after extraction")
@@ -3104,6 +3396,23 @@ class PipelineSession:
             lw.close()
 
 
+def run_smoke(workspace: str = "/content/scenealigner_ws") -> None:
+    """Run unit tests and S221 demo smoke check without initializing or altering ACTIVE_RUN."""
+    ws = os.path.abspath(os.path.expanduser(workspace))
+    hf_cache = os.path.join(ws, "hf_cache")
+    os.makedirs(ws, exist_ok=True)
+    os.makedirs(hf_cache, exist_ok=True)
+    os.environ.setdefault("HF_HOME", hf_cache)
+    lw = _CleanLogWriter(
+        os.path.join(ws, "smoke.log"),
+        echo_to_stdout=not _is_interactive_stdout(),
+    )
+    try:
+        run_smoke_stage({"workspace": ws}, lw)
+    finally:
+        lw.close()
+
+
 def init_session(
     *,
     workspace: str = "/content/scenealigner_ws",
@@ -3123,6 +3432,9 @@ def init_session(
     include_rooms: bool = False,
     structural_photo_semantics: bool = False,
     use_recon_cache: bool = True,
+    use_sam3_cache: bool = True,
+    sam3_model: str = DEFAULT_SAM3_MODEL,
+    sam3_score_thr: float = DEFAULT_SAM3_SCORE_THR,
     eval_modes: Sequence[str] | None = None,
     eval_checkpoint_dir: str | None = None,
     eval_every_epochs: int = 1,
@@ -3132,6 +3444,7 @@ def init_session(
     s3d_base_url: str | None = None,
     run_id: str | None = None,
     new_run: bool = False,
+    track_active_run: bool = True,
     tag: str | None = None,
     stages: Sequence[str] = ("prep", "train", "eval"),
     keep_zips: bool = False,
@@ -3162,6 +3475,8 @@ def init_session(
     if structural_photo_semantics:
         argv.append("--structural-photo-semantics")
     argv.append("--recon-cache" if use_recon_cache else "--no-recon-cache")
+    argv.append("--sam3-cache" if use_sam3_cache else "--no-sam3-cache")
+    argv.extend(["--sam3-model", sam3_model, "--sam3-score-thr", str(sam3_score_thr)])
     if no_gcs:
         argv.append("--no-gcs")
     elif gcs_uri is not None:
@@ -3172,6 +3487,8 @@ def init_session(
         argv.extend(["--run-id", run_id])
     if new_run:
         argv.append("--new-run")
+    if not track_active_run:
+        argv.append("--no-track-active-run")
     if tag:
         argv.extend(["--tag", tag])
     if keep_zips:
