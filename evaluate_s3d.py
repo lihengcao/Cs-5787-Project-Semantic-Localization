@@ -9,9 +9,11 @@ import json
 import os
 import subprocess
 import zipfile
+import zlib
 from collections.abc import Sequence
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -23,6 +25,11 @@ from scenealigner.inference import (S3D_MODEL_REPO, AlignmentFailureError, PoseA
                                    reconstruct_projection_geometry)
 from scenealigner.preprocess import ReconstructionDict, load_models, reconstruct
 from scenealigner.semantics import DEFAULT_CLIP_MODEL, ClipTextEncoder
+
+
+def _view_seed(scene: int, view_idx: int, base_seed: int = 42) -> int:
+    """Deterministic per-(scene, view_idx) seed for paired, resume-invariant sampling & RANSAC."""
+    return zlib.crc32(f"{base_seed}:{int(scene)}:{int(view_idx)}".encode("utf-8")) & 0xFFFFFFFF
 
 
 def pose_errors(
@@ -364,6 +371,9 @@ def main() -> None:
                         photo_sem = (p_idx, p_palette, recon["conf"])
 
                     for sem_mode in pending_modes:
+                        seed = _view_seed(int(scene), vi)
+                        np.random.seed(seed)
+                        cv2.setRNGSeed(seed & 0x7FFFFFFF)
                         use_sem_for_mode = sem_mode != "none" and args.photo_sem_source != "none"
                         alignment: PoseAlignment
                         try:

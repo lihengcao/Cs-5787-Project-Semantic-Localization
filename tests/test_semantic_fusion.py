@@ -280,6 +280,7 @@ def test_compute_fused_sim_matrix_modes_and_symmetry_tiebreaking() -> None:
 
 
 def test_feature_matching_and_semantic_contrastive_losses() -> None:
+    torch.manual_seed(0)
     same_scene = torch.zeros(1, 1, dtype=torch.bool)
     valid = torch.tensor([[True, True, True]])
     feat_a = torch.randn(1, 3, 8, requires_grad=True)

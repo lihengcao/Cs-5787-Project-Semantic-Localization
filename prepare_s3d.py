@@ -89,6 +89,24 @@ def pi3_sample(
     return render_training_map(points, proj_params), density_px, plan_px
 
 
+def _combine_conf_grid(
+    recon_conf: NDArray[np.floating[Any]],
+    photo_conf: NDArray[np.floating[Any]] | None,
+) -> NDArray[np.float32]:
+    """Combine Pi3 reconstruction confidence with optional 2D photo mask confidence."""
+    r_conf = np.asarray(recon_conf, dtype=np.float32)
+    r_conf = np.where(np.isfinite(r_conf) & (r_conf > 0.0), r_conf, np.float32(0.0))
+    if photo_conf is None:
+        return r_conf
+    p_conf = np.asarray(photo_conf, dtype=np.float32)
+    if p_conf.ndim == 2 and r_conf.ndim == 3:
+        p_conf = p_conf[None, ...]
+    if p_conf.shape != r_conf.shape:
+        raise ValueError(f"photo_conf shape {p_conf.shape} must match recon conf shape {r_conf.shape}")
+    p_conf = np.where(np.isfinite(p_conf) & (p_conf > 0.0), p_conf, np.float32(0.0))
+    return (r_conf * p_conf).astype(np.float32, copy=False)
+
+
 def project_depth_semantics(
     world_points: NDArray[np.floating[Any]],
     aligned_sem_idx: NDArray[np.integer[Any]],
@@ -97,6 +115,7 @@ def project_depth_semantics(
     size: int = 512,
     padding: float = 0.1,
     tau: float = 5.0,
+    photo_conf: NDArray[np.floating[Any]] | None = None,
 ) -> tuple[NDArray[np.uint8], NDArray[np.float32], NDArray[np.float16], list[str]]:
     """Project view semantics along Structured3D depth points using the exact depth_sample grid & filters."""
     aligned_arr = np.asarray(aligned_sem_idx)
@@ -104,6 +123,13 @@ def project_depth_semantics(
         raise ValueError(
             f"aligned_sem_idx shape {aligned_arr.shape} must match world_points spatial shape {world_points.shape[:2]}"
         )
+    conf_arr: NDArray[np.float32] | None = None
+    if photo_conf is not None:
+        conf_arr = np.asarray(photo_conf, dtype=np.float32)
+        if conf_arr.shape != world_points.shape[:2]:
+            raise ValueError(
+                f"photo_conf shape {conf_arr.shape} must match world_points spatial shape {world_points.shape[:2]}"
+            )
     empty_args = (
         np.empty(0, dtype=np.int32),
         np.empty(0, dtype=np.int32),
@@ -114,11 +140,14 @@ def project_depth_semantics(
     valid = ~np.isnan(world_points).any(axis=-1)
     points = world_points[valid]
     sem_pts = aligned_arr[valid]
+    conf_pts = None if conf_arr is None else conf_arr[valid]
     if len(points) == 0:
         return aggregate_topdown_semantics(*empty_args, tau=tau, labels=view_labels)
 
     keep_z = (points[:, 2] >= np.percentile(points[:, 2], 20.0)) & (points[:, 2] <= np.percentile(points[:, 2], 95.0))
     points, sem_pts = points[keep_z], sem_pts[keep_z]
+    if conf_pts is not None:
+        conf_pts = conf_pts[keep_z]
     if len(points) == 0:
         return aggregate_topdown_semantics(*empty_args, tau=tau, labels=view_labels)
 
@@ -128,6 +157,8 @@ def project_depth_semantics(
         & (y >= np.percentile(y, 2.5)) & (y <= np.percentile(y, 97.5))
     )
     x, y, sem_pts = x[keep_xy], y[keep_xy], sem_pts[keep_xy]
+    if conf_pts is not None:
+        conf_pts = conf_pts[keep_xy]
     if len(x) == 0:
         return aggregate_topdown_semantics(*empty_args, tau=tau, labels=view_labels)
 
@@ -138,7 +169,9 @@ def project_depth_semantics(
     scale = (size * (1 - padding * 2)) / span
     u = ((x - x.min()) * scale + (size - width * scale) / 2).astype(np.int32)
     v = size - 1 - ((y - y.min()) * scale + (size - height * scale) / 2).astype(np.int32)
-    return aggregate_topdown_semantics(v, u, sem_pts, view_palette, size, tau=tau, labels=view_labels)
+    return aggregate_topdown_semantics(
+        v, u, sem_pts, view_palette, size, point_conf=conf_pts, tau=tau, labels=view_labels
+    )
 
 
 def project_pi3_semantics(
@@ -147,15 +180,18 @@ def project_pi3_semantics(
     view_palette: NDArray[np.floating[Any]],
     view_labels: Sequence[str] | None = None,
     tau: float = 5.0,
+    photo_conf: NDArray[np.floating[Any]] | None = None,
 ) -> tuple[NDArray[np.uint8], NDArray[np.float32], NDArray[np.float16], list[str]]:
     """Project view semantics along pi3 points matching render_training_map rounding."""
     proj_params, points, mask = reconstruct_projection_geometry(recon["points_cam0"], recon["conf"], recon["est_gravity_cam"])
+    conf_grid = _combine_conf_grid(recon["conf"], photo_conf)
     return project_posed_semantics(
         points,
         mask,
         aligned_sem_idx,
         view_palette,
         proj_params,
+        conf_grid=conf_grid,
         tau=tau,
         training_rounding=True,
         labels=view_labels,

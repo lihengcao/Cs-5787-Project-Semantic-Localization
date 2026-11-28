@@ -492,3 +492,178 @@ def test_prepare_s3d_main_cli_semantic_modes(tmp_path: Path, monkeypatch: pytest
 
     df_no_sem = _run_cli(["--no_semantics"], "out_no_sem")
     assert df_no_sem.columns.tolist() == ["scene_id", "density", "floorplan", "correspondences"]
+
+
+def test_project_semantics_conf_grid_parity() -> None:
+    """T12: project_pi3_semantics uses recon['conf'] (and photo_conf); project_depth_semantics uses photo_conf."""
+    import prepare_s3d
+
+    stub_encoder = _OrthoTextEncoder()
+    h, w = 8, 8
+    xx, yy = np.meshgrid(np.linspace(-2.0, 2.0, w), np.linspace(-2.0, 2.0, h))
+    zz = np.linspace(0.5, 2.5, h * w).reshape(h, w)
+    pts = np.stack([xx, zz, yy], axis=-1).astype(np.float32)[None, ...]
+
+    # Make two central pixels land in the same top-down cell with opposite labels and asymmetric conf
+    pts[0, 3, 3] = np.array([0.0, 1.5, 0.0], dtype=np.float32)
+    pts[0, 3, 4] = np.array([0.0, 1.5, 0.0], dtype=np.float32)
+    conf = np.linspace(1.0, 3.0, h * w, dtype=np.float32).reshape(1, h, w)
+    conf[0, 3, 3] = 10.0
+    conf[0, 3, 4] = 5.0
+    recon: dict[str, Any] = {
+        "points_cam0": pts,
+        "conf": conf,
+        "extrinsics": np.eye(4, dtype=np.float32)[None, ...],
+        "est_gravity_cam": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        "preprocessed_images": np.zeros((1, h, w, 3), dtype=np.uint8),
+        "image_sizes": np.array([[h, w]], dtype=np.int64),
+    }
+    sem_idx = np.ones((h, w), dtype=np.uint8)
+    sem_idx[3, 3] = 1  # wall (high recon conf)
+    sem_idx[3, 4] = 2  # door (low recon conf)
+    pal = stub_encoder.encode_palette(["wall", "door"])
+    d_idx, _, _, d_lbls = prepare_s3d.project_pi3_semantics(recon, sem_idx, pal, ["wall", "door"])  # type: ignore[arg-type]
+    # The cell at (0, 0) should snap to wall due to higher recon["conf"]
+    assert "wall" in d_lbls
+    assert int((d_idx == d_lbls.index("wall") + 1).sum()) >= 1
+
+    # Now override with photo_conf favoring door strongly at (3, 4)
+    p_conf = np.ones((h, w), dtype=np.float32)
+    p_conf[3, 3] = 0.01
+    p_conf[3, 4] = 100.0
+    d_idx2, _, _, d_lbls2 = prepare_s3d.project_pi3_semantics(
+        recon, sem_idx, pal, ["wall", "door"], photo_conf=p_conf  # type: ignore[arg-type]
+    )
+    assert "door" in d_lbls2
+    assert int((d_idx2 == d_lbls2.index("door") + 1).sum()) >= 1
+
+    # Depth projection also respects photo_conf when two points share a cell
+    wp = np.stack([xx, yy, zz], axis=-1).astype(np.float64)
+    wp[3, 3] = np.array([0.0, 0.0, 1.5], dtype=np.float64)
+    wp[3, 4] = np.array([0.0, 0.0, 1.5], dtype=np.float64)
+    d_idx3, _, _, d_lbls3 = prepare_s3d.project_depth_semantics(
+        wp, sem_idx, pal, ["wall", "door"], photo_conf=p_conf
+    )
+    assert "door" in d_lbls3
+    assert int((d_idx3 == d_lbls3.index("door") + 1).sum()) >= 1
+
+
+def test_evaluate_s3d_paired_and_resume_invariant_rng(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T13: Per-(scene, view) RNG seeding gives identical errors across mode orderings and --resume."""
+    import json
+    import evaluate_s3d
+    from scenealigner import structured3d as s3d
+
+    stub_encoder = _OrthoTextEncoder()
+
+    s3d_root = tmp_path / "s3d"
+    for sc in (3250, 3251):
+        vdir = s3d_root / f"scene_{sc:05d}" / "2D_rendering" / "0" / "perspective" / "full" / "0"
+        vdir.mkdir(parents=True)
+        for fname in ("rgb_rawlight.png", "depth.png", "camera_pose.txt"):
+            (vdir / fname).write_bytes(b"")
+
+    monkeypatch.setattr(s3d, "TEST_SCENES", range(3250, 3252))
+    monkeypatch.setattr(s3d, "load_floorplan", lambda d: (Image.new("L", (512, 512), 255), ((0.0, 0.0), 1.0, (0, 0))))
+    monkeypatch.setattr(
+        s3d,
+        "load_semantic_floorplan",
+        lambda d, text_encoder=None, include_rooms=False, plan_params=None: (
+            np.ones((512, 512), dtype=np.uint8),
+            stub_encoder.encode_palette(["wall"]),
+            ["wall"],
+        ),
+    )
+    monkeypatch.setattr(
+        s3d,
+        "load_view_gt_semantics",
+        lambda vd, text_encoder=None, allowed_labels=None: (
+            np.ones((518, 518), dtype=np.uint8),
+            stub_encoder.encode_palette(["wall"]),
+            ["wall"],
+        ),
+    )
+    monkeypatch.setattr(evaluate_s3d, "load_models", lambda recon_model="pi3-original": (object(), object()))
+    monkeypatch.setattr(evaluate_s3d, "load_model", lambda ckpt, dino=None: object())
+    monkeypatch.setattr(
+        evaluate_s3d,
+        "load_semantic_adapter",
+        lambda src, device=None: (evaluate_s3d.SemanticAdapter(), 0.5),
+    )
+    monkeypatch.setattr(evaluate_s3d, "ClipTextEncoder", lambda *a, **kw: stub_encoder)
+    monkeypatch.setattr(
+        evaluate_s3d,
+        "reconstruct",
+        lambda imgs, m, g: {
+            "points_cam0": np.zeros((1, 8, 8, 3), dtype=np.float32),
+            "conf": np.ones((1, 8, 8), dtype=np.float32),
+            "extrinsics": np.eye(4, dtype=np.float32)[None, ...],
+            "est_gravity_cam": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        },
+    )
+
+    def _fake_align(recon, plan_img, model, **kwargs):
+        # Sample both np.random and cv2 RNG to detect drift across modes or resume boundaries
+        import cv2
+
+        cv_buf = np.zeros((1, 1), dtype=np.float32)
+        cv2.randn(cv_buf, np.array([0.0], dtype=np.float32), np.array([1.0], dtype=np.float32))
+        draw = float(np.random.rand()) + float(cv_buf[0, 0])
+        return {"proj_params": {"draw": draw}, "M": np.eye(2, 3)}
+
+    monkeypatch.setattr(evaluate_s3d, "align_to_floorplan", _fake_align)
+    monkeypatch.setattr(
+        evaluate_s3d,
+        "pose_errors",
+        lambda recon, alignment, plan_params, view_dir: (alignment["proj_params"]["draw"], 0.0),
+    )
+
+    recorded_by_mode: dict[str, list[float]] = {}
+    orig_compute_metrics = evaluate_s3d.compute_metrics
+
+    def _run_eval(modes: list[str], out_dir: Path, extra: list[str] | None = None) -> dict[str, dict[str, float]]:
+        recorded_by_mode.clear()
+
+        def _capture_metrics(t_errs: list[float], r_errs: list[float]) -> dict[str, float]:
+            return {"Pos@0.1m": float(t_errs[0]), "Pos@0.5m": float(t_errs[1]), "Pos@1.0m": 0.0, "Ang&Pos@(30,1m)": 0.0}
+
+        monkeypatch.setattr(evaluate_s3d, "compute_metrics", _capture_metrics)
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "evaluate_s3d.py",
+                "--s3d_root",
+                str(s3d_root),
+                "--sem_modes",
+                *modes,
+                "--output_dir",
+                str(out_dir),
+                *(extra or []),
+            ],
+        )
+        evaluate_s3d.main()
+        return {m: json.loads((out_dir / f"eval_s3d_{m}.json").read_text()) for m in modes}
+
+    res_a = _run_eval(["none", "consensus"], tmp_path / "run_a")
+    res_b = _run_eval(["consensus", "none"], tmp_path / "run_b")
+    assert res_a["none"] == res_a["consensus"] == res_b["none"] == res_b["consensus"]
+
+    # Simulate resume after scene 3250 already recorded
+    res_c_dir = tmp_path / "run_c"
+    res_c_dir.mkdir(parents=True)
+    prog_path = res_c_dir / "eval_progress_none_consensus.jsonl"
+    prog_path.write_text(
+        json.dumps(
+            {
+                "scene": 3250,
+                "modes": {
+                    "none": {"t_errs": [res_a["none"]["Pos@0.1m"]], "r_errs": [0.0], "failed": 0},
+                    "consensus": {"t_errs": [res_a["consensus"]["Pos@0.1m"]], "r_errs": [0.0], "failed": 0},
+                },
+            }
+        )
+        + "\n"
+    )
+    res_c = _run_eval(["none", "consensus"], res_c_dir, extra=["--resume"])
+    assert res_c["none"]["Pos@0.5m"] == res_a["none"]["Pos@0.5m"]
+    monkeypatch.setattr(evaluate_s3d, "compute_metrics", orig_compute_metrics)
