@@ -253,13 +253,22 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", help="resume from per-scene JSONL progress and skip finished modes")
     parser.add_argument("--sync_gcs_uri", default=None, help="optional gs://... directory URI to rsync progress and outputs")
     parser.add_argument("--sync_every_scenes", type=int, default=25, help="sync eval directory to GCS every N scenes")
-    parser.add_argument("--max_scenes", type=int, default=None, help="evaluate only the first N test scenes")
+    parser.add_argument(
+        "--scenes",
+        type=int,
+        nargs=2,
+        default=None,
+        help="optional half-open scene range [start, end) overriding default test split 3250..3500",
+    )
+    parser.add_argument("--max_scenes", type=int, default=None, help="evaluate only the first N scenes")
     args = parser.parse_args()
 
     if args.lambda_sem is not None and args.lambda_sem < 0.0:
         raise ValueError(f"--lambda_sem must be non-negative, got {args.lambda_sem}")
     if args.sync_every_scenes <= 0:
         raise ValueError(f"--sync_every_scenes must be positive, got {args.sync_every_scenes}")
+    if args.scenes is not None and args.scenes[0] >= args.scenes[1]:
+        raise ValueError(f"--scenes requires start < end, got {args.scenes}")
     if args.max_scenes is not None and args.max_scenes <= 0:
         raise ValueError(f"--max_scenes must be positive, got {args.max_scenes}")
     if not (0.0 <= args.sam3_score_thr <= 1.0):
@@ -318,7 +327,7 @@ def main() -> None:
             raise ValueError(f"lambda_sem must be non-negative, got {eff_lambda}")
         text_encoder = ClipTextEncoder(args.clip_model)
 
-    eval_scenes = list(s3d.TEST_SCENES)
+    eval_scenes = list(range(args.scenes[0], args.scenes[1])) if args.scenes is not None else list(s3d.TEST_SCENES)
     if args.max_scenes is not None:
         eval_scenes = eval_scenes[: args.max_scenes]
 
@@ -326,7 +335,7 @@ def main() -> None:
         done_scenes, results_by_mode = _load_eval_progress(
             progress_path,
             pending_modes,
-            allowed_scenes={int(s) for s in eval_scenes} if args.max_scenes is not None else None,
+            allowed_scenes={int(s) for s in eval_scenes} if (args.scenes is not None or args.max_scenes is not None) else None,
         )
     else:
         done_scenes, results_by_mode = set(), {m: {"t_errs": [], "r_errs": [], "failed": 0} for m in pending_modes}
@@ -348,7 +357,12 @@ def main() -> None:
         return sam3_segmenter
     progress_mode = "a" if args.resume else "w"
     scenes_since_sync = 0
-    desc = f"eval s3d ({len(eval_scenes)} scenes)" if args.max_scenes is not None else "eval s3d"
+    if args.scenes is not None and eval_scenes:
+        desc = f"eval s3d ({eval_scenes[0]}..{eval_scenes[-1] + 1}, {len(eval_scenes)} scenes)"
+    elif args.max_scenes is not None:
+        desc = f"eval s3d ({len(eval_scenes)} scenes)"
+    else:
+        desc = "eval s3d"
     pbar = tqdm(eval_scenes, desc=desc)
     set_postfix = getattr(pbar, "set_postfix_str", None)
     close_pbar = getattr(pbar, "close", None)

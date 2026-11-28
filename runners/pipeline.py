@@ -40,6 +40,15 @@ PHOTO_SEM_SOURCE_CHOICES = ("gt", "sam3", "none")
 SEM_MODE_CHOICES = ("none", "uniform", "consensus")
 STAGE_CHOICES = ("smoke", "prep", "train", "eval", "backup")
 TRAIN_VALID_CHUNKS = tuple(c for c in range(15) if c != 8)
+VAL_SCENE_RANGE = range(3200, 3250)
+VAL_SCENES_TAR = "val_scenes_3200_3250.tar"
+VAL_RECON_TAR = "val_recon_3200_3250.tar"
+VAL_SAM3_CACHE_PREFIX = "s3d_eval/val_sam3_cache"
+VAL_VIEW_PATTERNS = [
+    f"Structured3D/scene_032{d}*/2D_rendering/*/perspective/full/*/{fname}"
+    for d in range(5)
+    for fname in ("rgb_rawlight.png", "depth.png", "semantic.png", "camera_pose.txt")
+]
 TEST_SCENE_RANGE = range(3250, 3500)
 TEST_SCENES_TAR = "test_scenes_3250_3500.tar"
 RECON_CACHE_PREFIX = "s3d_eval/recon_cache_pi3_orig"
@@ -910,6 +919,14 @@ def are_test_scenes_ready(s3d_raw_dir: str) -> bool:
         os.path.exists(os.path.join(s3d_raw_dir, f"scene_{s:05d}", "annotation_3d.json"))
         and os.path.isdir(os.path.join(s3d_raw_dir, f"scene_{s:05d}", "2D_rendering"))
         for s in TEST_SCENE_RANGE
+    )
+
+
+def are_val_scenes_ready(s3d_raw_dir: str) -> bool:
+    return all(
+        os.path.exists(os.path.join(s3d_raw_dir, f"scene_{s:05d}", "annotation_3d.json"))
+        and os.path.isdir(os.path.join(s3d_raw_dir, f"scene_{s:05d}", "2D_rendering"))
+        for s in VAL_SCENE_RANGE
     )
 
 
@@ -2038,14 +2055,228 @@ def _prepare_eval_sam3_cache(
     return use_sam3_cache, sam3_cache_dir
 
 
-def _count_nonempty_test_scene_dirs(root_dir: str) -> int:
+def _count_nonempty_scene_dirs(root_dir: str, scene_range: range) -> int:
     if not os.path.isdir(root_dir):
         return 0
     return sum(
         1
-        for s in TEST_SCENE_RANGE
+        for s in scene_range
         if os.path.isdir(sdir := os.path.join(root_dir, f"scene_{s:05d}")) and any(os.scandir(sdir))
     )
+
+
+def _count_nonempty_test_scene_dirs(root_dir: str) -> int:
+    return _count_nonempty_scene_dirs(root_dir, TEST_SCENE_RANGE)
+
+
+def archive_val_scenes(
+    paths: dict[str, str],
+    gcs_uri: str,
+    log_writer: _CleanLogWriter,
+    *,
+    overwrite: bool = False,
+) -> None:
+    if not gcs_uri:
+        return
+    base = gcs_uri.rstrip("/")
+    gcs_tar = f"{base}/s3d_eval/{VAL_SCENES_TAR}"
+    if not overwrite and gcs_exists(gcs_tar):
+        return
+    if not are_val_scenes_ready(paths["s3d_raw"]):
+        raise RuntimeError(f"Cannot archive {VAL_SCENES_TAR} before all val scenes are ready locally.")
+    local_tar = os.path.join(paths["workspace"], VAL_SCENES_TAR)
+    try:
+        log_writer.log_line(f"Archiving Structured3D val scenes (3200..3249) -> {gcs_tar}...")
+        with tarfile.open(local_tar, "w") as tf:
+            for s in VAL_SCENE_RANGE:
+                sid = f"scene_{s:05d}"
+                sdir = os.path.join(paths["s3d_raw"], sid)
+                anno = os.path.join(sdir, "annotation_3d.json")
+                views_dir = os.path.join(sdir, "2D_rendering")
+                if os.path.exists(anno):
+                    tf.add(anno, arcname=f"{sid}/annotation_3d.json")
+                if os.path.isdir(views_dir):
+                    tf.add(views_dir, arcname=f"{sid}/2D_rendering")
+        gcs_cp(local_tar, gcs_tar, check=True)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def ensure_val_scenes(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    cfg: dict[str, str],
+    log_writer: _CleanLogWriter,
+) -> None:
+    gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
+    gcs_tar = f"{gcs_uri}/s3d_eval/{VAL_SCENES_TAR}" if gcs_uri else ""
+
+    if are_val_scenes_ready(paths["s3d_raw"]):
+        if gcs_tar and not gcs_exists(gcs_tar):
+            archive_val_scenes(paths, gcs_uri, log_writer)
+        return
+
+    had_broken_gcs_tar = False
+    if gcs_tar and gcs_exists(gcs_tar):
+        local_tar = os.path.join(paths["workspace"], VAL_SCENES_TAR)
+        try:
+            log_writer.log_line(f"Restoring {VAL_SCENES_TAR} from {gcs_tar}...")
+            gcs_cp(gcs_tar, local_tar, check=True)
+            _safe_extract_tar(local_tar, paths["s3d_raw"])
+        except (tarfile.TarError, subprocess.CalledProcessError, OSError, EOFError, ValueError) as exc:
+            had_broken_gcs_tar = True
+            log_writer.log_line(
+                f"[warn] Restoring {VAL_SCENES_TAR} from GCS failed ({exc}); falling back to zip extraction."
+            )
+        finally:
+            if os.path.exists(local_tar):
+                os.remove(local_tar)
+        if not had_broken_gcs_tar and are_val_scenes_ready(paths["s3d_raw"]):
+            return
+        if not had_broken_gcs_tar:
+            had_broken_gcs_tar = True
+            log_writer.log_line(f"[warn] Restored {VAL_SCENES_TAR} was incomplete; falling back to zip extraction.")
+
+    anno_sentinel = os.path.join(paths["s3d_raw"], "scene_03200", "annotation_3d.json")
+    if not all(os.path.exists(os.path.join(paths["s3d_raw"], f"scene_{s:05d}", "annotation_3d.json")) for s in VAL_SCENE_RANGE):
+        extract_7z(
+            fetch_zip("Structured3D_annotation_3d.zip", paths, cfg, log_writer),
+            ["Structured3D/*/annotation_3d.json"],
+            anno_sentinel,
+            paths["workspace"],
+            delete_zip=not args.keep_zips,
+            log_writer=log_writer,
+        )
+    if not all(os.path.isdir(os.path.join(paths["s3d_raw"], f"scene_{s:05d}", "2D_rendering")) for s in VAL_SCENE_RANGE):
+        extract_7z(
+            fetch_zip("Structured3D_perspective_full_16.zip", paths, cfg, log_writer),
+            VAL_VIEW_PATTERNS,
+            os.path.join(paths["s3d_raw"], "scene_03200", "2D_rendering"),
+            paths["workspace"],
+            delete_zip=not args.keep_zips,
+            log_writer=log_writer,
+        )
+    if gcs_uri and are_val_scenes_ready(paths["s3d_raw"]):
+        archive_val_scenes(paths, gcs_uri, log_writer, overwrite=had_broken_gcs_tar)
+
+
+def restore_val_recon_cache(paths: dict[str, str], gcs_uri: str, log_writer: _CleanLogWriter) -> None:
+    if not gcs_uri:
+        return
+    base = gcs_uri.rstrip("/")
+    recon_dir = paths["s3d_recon_cache"]
+    os.makedirs(recon_dir, exist_ok=True)
+    if _is_recon_shard_complete(recon_dir, VAL_SCENE_RANGE.start, VAL_SCENE_RANGE.stop, s3d_raw_dir=paths["s3d_raw"]):
+        return
+    gcs_tar = f"{base}/{RECON_CACHE_PREFIX}/{VAL_RECON_TAR}"
+    if not gcs_exists(gcs_tar):
+        return
+    local_tar = os.path.join(paths["workspace"], VAL_RECON_TAR)
+    try:
+        log_writer.log_line(f"Restoring val recon cache {VAL_RECON_TAR} from GCS...")
+        gcs_cp(gcs_tar, local_tar, check=True)
+        _safe_extract_tar(local_tar, recon_dir)
+    except (tarfile.TarError, subprocess.CalledProcessError, OSError, EOFError, ValueError) as exc:
+        log_writer.log_line(
+            f"[warn] Corrupt or unreadable val recon cache {gcs_tar} ({exc}); removing broken remote archive."
+        )
+        gcs_rm(gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def archive_val_recon_cache(paths: dict[str, str], gcs_uri: str, log_writer: _CleanLogWriter) -> None:
+    if not gcs_uri:
+        return
+    base = gcs_uri.rstrip("/")
+    recon_dir = paths["s3d_recon_cache"]
+    if not os.path.isdir(recon_dir):
+        return
+    if not _is_recon_shard_complete(recon_dir, VAL_SCENE_RANGE.start, VAL_SCENE_RANGE.stop, s3d_raw_dir=paths["s3d_raw"]):
+        return
+    gcs_tar = f"{base}/{RECON_CACHE_PREFIX}/{VAL_RECON_TAR}"
+    if gcs_exists(gcs_tar):
+        return
+    local_tar = os.path.join(paths["workspace"], VAL_RECON_TAR)
+    try:
+        log_writer.log_line(f"Uploading val recon cache {VAL_RECON_TAR} -> {gcs_tar}...")
+        with tarfile.open(local_tar, "w") as tf:
+            for s in VAL_SCENE_RANGE:
+                sid = f"scene_{s:05d}"
+                sdir = os.path.join(recon_dir, sid)
+                if os.path.isdir(sdir):
+                    tf.add(sdir, arcname=sid)
+        gcs_cp(local_tar, gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def restore_val_sam3_cache(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    gcs_uri: str,
+    log_writer: _CleanLogWriter,
+) -> None:
+    if not gcs_uri or str(args.photo_sem_source) != "sam3":
+        return
+    base = gcs_uri.rstrip("/")
+    preset_key = _sam3_preset_key_for_args(args)
+    preset_dir = os.path.join(paths["s3d_sam3_cache"], preset_key)
+    if _count_nonempty_scene_dirs(preset_dir, VAL_SCENE_RANGE) >= len(VAL_SCENE_RANGE):
+        return
+    gcs_tar = f"{base}/{VAL_SAM3_CACHE_PREFIX}/{preset_key}.tar"
+    if not gcs_exists(gcs_tar):
+        return
+    os.makedirs(paths["s3d_sam3_cache"], exist_ok=True)
+    local_tar = os.path.join(paths["workspace"], f"val_sam3_{preset_key}.tar")
+    try:
+        log_writer.log_line(f"Restoring val SAM 3 cache {preset_key}.tar from GCS...")
+        gcs_cp(gcs_tar, local_tar, check=True)
+        _safe_extract_tar(local_tar, paths["s3d_sam3_cache"])
+    except (tarfile.TarError, subprocess.CalledProcessError, OSError, EOFError, ValueError) as exc:
+        log_writer.log_line(
+            f"[warn] Corrupt or unreadable val SAM 3 cache archive {gcs_tar} ({exc}); removing broken remote archive."
+        )
+        gcs_rm(gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
+
+
+def archive_val_sam3_cache(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    gcs_uri: str,
+    log_writer: _CleanLogWriter,
+    *,
+    overwrite: bool = False,
+) -> None:
+    if not gcs_uri or str(args.photo_sem_source) != "sam3":
+        return
+    base = gcs_uri.rstrip("/")
+    preset_key = _sam3_preset_key_for_args(args)
+    preset_dir = os.path.join(paths["s3d_sam3_cache"], preset_key)
+    if _count_nonempty_scene_dirs(preset_dir, VAL_SCENE_RANGE) == 0:
+        return
+    gcs_tar = f"{base}/{VAL_SAM3_CACHE_PREFIX}/{preset_key}.tar"
+    if not overwrite and gcs_exists(gcs_tar):
+        return
+    local_tar = os.path.join(paths["workspace"], f"val_sam3_{preset_key}.tar")
+    try:
+        log_writer.log_line(f"Uploading val SAM 3 cache {preset_key}.tar -> {gcs_tar}...")
+        with tarfile.open(local_tar, "w") as tf:
+            for s in VAL_SCENE_RANGE:
+                sid = f"scene_{s:05d}"
+                sdir = os.path.join(preset_dir, sid)
+                if os.path.isdir(sdir) and any(os.scandir(sdir)):
+                    tf.add(sdir, arcname=f"{preset_key}/{sid}")
+        gcs_cp(local_tar, gcs_tar, check=False)
+    finally:
+        if os.path.exists(local_tar):
+            os.remove(local_tar)
 
 
 def restore_eval_sam3_cache(
@@ -2762,7 +2993,9 @@ def _build_eval_cmd(
     use_recon_cache: bool,
     recon_cache_dir: str,
     sync_uri: str,
+    scenes: tuple[int, int] | None = None,
     max_scenes: int | None = None,
+    lambda_sem: float | None = None,
     use_sam3_cache: bool = False,
     sam3_cache_dir: str | None = None,
 ) -> list[str]:
@@ -2780,7 +3013,9 @@ def _build_eval_cmd(
         "--output_dir",
         output_dir,
         "--resume",
+        *(["--scenes", str(scenes[0]), str(scenes[1])] if scenes is not None else []),
         *(["--max_scenes", str(max_scenes)] if max_scenes is not None else []),
+        *(["--lambda_sem", str(lambda_sem)] if lambda_sem is not None else []),
         *(["--recon_cache", recon_cache_dir] if use_recon_cache else []),
         *(["--include_rooms"] if args.include_rooms else []),
         *(["--structural_photo_semantics"] if args.structural_photo_semantics else []),
@@ -2922,11 +3157,154 @@ def _resolve_eval_modes(args: argparse.Namespace, ckpt_dir: str) -> list[str]:
     return ["none", "uniform", "consensus"]
 
 
+def _format_lambda_tag(lam: float) -> str:
+    return f"lam_{float(lam):g}".replace(".", "p")
+
+
+def run_val_lambda_tune_stage(
+    args: argparse.Namespace,
+    paths: dict[str, str],
+    cfg: dict[str, str],
+    log_writer: _CleanLogWriter,
+    *,
+    lambdas: Sequence[float] = (0.15, 0.25, 0.35, 0.5),
+    max_scenes: int = 50,
+    selection_mode: str | None = None,
+) -> float:
+    lam_list = [float(x) for x in lambdas]
+    if not lam_list:
+        raise ValueError("lambdas must be non-empty.")
+    if any(x < 0.0 for x in lam_list):
+        raise ValueError(f"All lambdas must be non-negative, got {lam_list}")
+    if not (1 <= max_scenes <= len(VAL_SCENE_RANGE)):
+        raise ValueError(f"max_scenes must be in 1..{len(VAL_SCENE_RANGE)}, got {max_scenes}")
+
+    run_out = paths["run_out"]
+    run_id = os.path.basename(run_out)
+    raw_ckpt_dir = args.eval_checkpoint_dir or run_out
+    gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
+
+    if gcs_uri and raw_ckpt_dir == run_out:
+        restore_run_from_gcs(paths, gcs_uri, allow_log_overwrite=False)
+
+    ckpt_dir = _resolve_eval_checkpoint_dir(raw_ckpt_dir, paths, log_writer)
+    sel_mode = selection_mode or (args.sem_mode if args.sem_mode != "none" else "consensus")
+    if args.photo_sem_source == "none":
+        tune_modes = ["none"]
+        sel_mode = "none"
+    else:
+        tune_modes = ["uniform", "consensus"]
+        if sel_mode not in tune_modes:
+            tune_modes.append(sel_mode)
+
+    log_writer.log_line(
+        f"=== Stage: val_lambda_tune (scenes={VAL_SCENE_RANGE.start}..{VAL_SCENE_RANGE.start + max_scenes}, "
+        f"lambdas={lam_list}, select_by={sel_mode}) ==="
+    )
+    ensure_val_scenes(args, paths, cfg, log_writer)
+
+    use_recon_cache = bool(getattr(args, "use_recon_cache", True))
+    recon_cache_dir = paths["s3d_recon_cache"]
+    if use_recon_cache:
+        cache_empty = not os.path.isdir(recon_cache_dir) or not os.listdir(recon_cache_dir)
+        if cache_empty and shutil.disk_usage(paths["workspace"]).free < MIN_RECON_CACHE_FREE_BYTES:
+            log_writer.log_line("[warn] Free disk below 22 GiB; disabling local --recon_cache for val tuning.")
+            use_recon_cache = False
+        elif gcs_uri:
+            restore_val_recon_cache(paths, gcs_uri, log_writer)
+
+    use_sam3_cache = bool(getattr(args, "use_sam3_cache", True)) and str(args.photo_sem_source) == "sam3"
+    sam3_cache_dir = paths["s3d_sam3_cache"]
+    if use_sam3_cache and gcs_uri:
+        restore_val_sam3_cache(args, paths, gcs_uri, log_writer)
+
+    tune_root = os.path.join(run_out, "val_lambda_tune")
+    os.makedirs(tune_root, exist_ok=True)
+    results_by_lambda: dict[str, dict[str, dict[str, float]]] = {}
+    tune_succeeded = False
+    try:
+        for lam in lam_list:
+            lam_tag = _format_lambda_tag(lam)
+            lam_dir = os.path.join(tune_root, lam_tag)
+            os.makedirs(lam_dir, exist_ok=True)
+            lam_sync = f"{gcs_uri}/runs/{run_id}/val_lambda_tune/{lam_tag}" if gcs_uri else ""
+            cmd = _build_eval_cmd(
+                args,
+                paths,
+                ckpt_dir=ckpt_dir,
+                output_dir=lam_dir,
+                eval_modes=tune_modes,
+                use_recon_cache=use_recon_cache,
+                recon_cache_dir=recon_cache_dir,
+                sync_uri=lam_sync,
+                scenes=(VAL_SCENE_RANGE.start, VAL_SCENE_RANGE.stop),
+                max_scenes=max_scenes,
+                lambda_sem=lam,
+                use_sam3_cache=use_sam3_cache,
+                sam3_cache_dir=sam3_cache_dir,
+            )
+            log_writer.log_line(f"[val-tune] Evaluating lambda_sem={lam:g} on {max_scenes} val scenes...")
+            run_live(cmd, log_writer)
+            lam_metrics: dict[str, dict[str, float]] = {}
+            for m in tune_modes:
+                parsed = _is_valid_eval_metrics_file(os.path.join(lam_dir, f"eval_s3d_{m}.json"))
+                if parsed is None:
+                    raise RuntimeError(f"Expected valid val eval metrics for mode {m!r} in {lam_dir}")
+                lam_metrics[m] = parsed
+            results_by_lambda[f"{lam:g}"] = lam_metrics
+        tune_succeeded = True
+    finally:
+        if use_recon_cache and gcs_uri:
+            archive_val_recon_cache(paths, gcs_uri, log_writer)
+        if use_sam3_cache and gcs_uri:
+            archive_val_sam3_cache(
+                args,
+                paths,
+                gcs_uri,
+                log_writer,
+                overwrite=(tune_succeeded and max_scenes == len(VAL_SCENE_RANGE)),
+            )
+
+    def _score_lam(lam: float) -> tuple[float, float, float, float]:
+        m = results_by_lambda[f"{lam:g}"][sel_mode]
+        return (
+            float(m["Pos@1.0m"]),
+            float(m["Ang&Pos@(30,1m)"]),
+            float(m["Pos@0.5m"]),
+            float(m["Pos@0.1m"]),
+        )
+
+    best_lambda = max(lam_list, key=_score_lam)
+    selection = {
+        "val_scenes": [VAL_SCENE_RANGE.start, VAL_SCENE_RANGE.start + max_scenes],
+        "max_scenes": int(max_scenes),
+        "train_lambda_sem": float(args.lambda_sem),
+        "selection_mode": sel_mode,
+        "best_lambda": float(best_lambda),
+        "results_by_lambda": results_by_lambda,
+    }
+    _atomic_write_text(os.path.join(tune_root, "selection.json"), json.dumps(selection, indent=2) + "\n")
+
+    log_writer.log_line(
+        f"=== Val Lambda Sweep ({max_scenes} val scenes, select_by={sel_mode} -> best_lambda={best_lambda:g}) ==="
+    )
+    for lam in lam_list:
+        log_writer.log_line(f"  lambda_sem={lam:g}:")
+        for tbl_line in format_results_table(results_by_lambda[f"{lam:g}"]).splitlines():
+            log_writer.log_line(f"    {tbl_line}")
+
+    if gcs_uri:
+        gcs_rsync(tune_root, f"{gcs_uri}/runs/{run_id}/val_lambda_tune", check=False)
+    return float(best_lambda)
+
+
 def run_eval_stage(
     args: argparse.Namespace,
     paths: dict[str, str],
     cfg: dict[str, str],
     log_writer: _CleanLogWriter,
+    *,
+    eval_lambda_sem: float | None = None,
 ) -> list[str]:
     run_out = paths["run_out"]
     run_id = os.path.basename(run_out)
@@ -2939,8 +3317,9 @@ def run_eval_stage(
 
     ckpt_dir = _resolve_eval_checkpoint_dir(raw_ckpt_dir, paths, log_writer)
     eval_modes = _resolve_eval_modes(args, ckpt_dir)
+    lam_note = f", eval_lambda_sem={eval_lambda_sem:g}" if eval_lambda_sem is not None else ""
     log_writer.log_line(
-        f"=== Stage: eval (checkpoint={ckpt_dir}, modes={eval_modes}, photo_sem={args.photo_sem_source}) ==="
+        f"=== Stage: eval (checkpoint={ckpt_dir}, modes={eval_modes}, photo_sem={args.photo_sem_source}{lam_note}) ==="
     )
 
     ensure_eval_test_scenes(args, paths, cfg, log_writer)
@@ -2958,6 +3337,7 @@ def run_eval_stage(
         recon_cache_dir=recon_cache_dir,
         sync_uri=sync_uri,
         max_scenes=eval_max_scenes,
+        lambda_sem=eval_lambda_sem,
         use_sam3_cache=use_sam3_cache,
         sam3_cache_dir=sam3_cache_dir,
     )
@@ -3105,6 +3485,7 @@ def write_final_results(
     log_writer: _CleanLogWriter,
     *,
     resumed: bool = False,
+    eval_lambda_sem: float | None = None,
 ) -> dict[str, Any]:
     run_out = paths["run_out"]
     run_id = os.path.basename(run_out)
@@ -3135,6 +3516,21 @@ def write_final_results(
     log_csv = os.path.join(run_out, "log.csv")
     last_step, last_loss = _read_last_training_log(log_csv)
     epoch_evals = _read_epoch_evals(run_out)
+    val_tune_sel: dict[str, Any] | None = None
+    val_sel_path = os.path.join(run_out, "val_lambda_tune", "selection.json")
+    if os.path.exists(val_sel_path):
+        try:
+            with open(val_sel_path, encoding="utf-8") as f:
+                parsed_sel = json.load(f)
+            if isinstance(parsed_sel, dict):
+                val_tune_sel = parsed_sel
+        except (OSError, json.JSONDecodeError, ValueError):
+            val_tune_sel = None
+    eff_eval_lambda = (
+        float(eval_lambda_sem)
+        if eval_lambda_sem is not None
+        else (float(val_tune_sel["best_lambda"]) if isinstance(val_tune_sel, dict) and "best_lambda" in val_tune_sel else None)
+    )
     ranges = covered_scene_ranges(paths["s3d_data"])
     gcs_uri = cfg["gcs_backup_uri"].rstrip("/")
     finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3173,6 +3569,11 @@ def write_final_results(
             "freeze_lora": args.freeze_lora,
             "sem_mode": args.sem_mode,
             "lambda_sem": args.lambda_sem,
+            **(
+                {"eval_lambda_sem": eff_eval_lambda}
+                if eff_eval_lambda is not None
+                else {}
+            ),
             "alpha_sem": args.alpha_sem,
             "photo_sem_source": args.photo_sem_source,
             "include_rooms": args.include_rooms,
@@ -3210,6 +3611,7 @@ def write_final_results(
         },
         "eval_metrics": eval_metrics,
         "epoch_evals": epoch_evals,
+        **({"val_lambda_tune": val_tune_sel} if val_tune_sel is not None else {}),
         "artifacts": {
             "summary_json": paths["summary_json"],
             "summary_txt": paths["summary_txt"],
@@ -3241,10 +3643,19 @@ def write_final_results(
         f"Prepared Slices  : {slices_str}",
         f"Checkpoint       : {ckpt_status}",
         f"GCS Backup URI   : {summary['config']['gcs_backup_uri'] or 'disabled'}",
+    ]
+    if eff_eval_lambda is not None:
+        lines.append(f"Eval Lambda Sem  : {eff_eval_lambda:g} (train lambda_sem={args.lambda_sem:g})")
+    if isinstance(val_tune_sel, dict):
+        lines.append(
+            f"Val Lambda Tune  : best={val_tune_sel.get('best_lambda')} "
+            f"(mode={val_tune_sel.get('selection_mode')}, val_scenes={val_tune_sel.get('val_scenes')})"
+        )
+    lines.extend([
         "",
         "Structured3D Single-View Localization (Table 3, Recall %):",
         format_results_table(eval_metrics),
-    ]
+    ])
     if epoch_evals:
         lines.extend(["", f"Between-Epoch Subset Evals ({epoch_evals[0].get('max_scenes', '?')} scenes):"])
         for rec in epoch_evals:
@@ -3470,6 +3881,7 @@ class PipelineSession:
         )
         self.run_id = os.path.basename(paths["run_out"])
         self.eval_modes: list[str] | None = list(args.eval_modes) if args.eval_modes else None
+        self.eval_lambda_sem: float | None = None
 
     def _open_log(self) -> _CleanLogWriter:
         return _CleanLogWriter(
@@ -3499,10 +3911,42 @@ class PipelineSession:
         finally:
             lw.close()
 
-    def run_eval(self) -> list[str]:
+    def run_val_lambda_tune(
+        self,
+        lambdas: Sequence[float] = (0.15, 0.25, 0.35, 0.5),
+        *,
+        max_scenes: int = 50,
+        selection_mode: str | None = None,
+    ) -> float:
         lw = self._open_log()
         try:
-            self.eval_modes = run_eval_stage(self.args, self.paths, self.cfg, lw)
+            best = run_val_lambda_tune_stage(
+                self.args,
+                self.paths,
+                self.cfg,
+                lw,
+                lambdas=lambdas,
+                max_scenes=max_scenes,
+                selection_mode=selection_mode,
+            )
+            self.eval_lambda_sem = best
+            return best
+        finally:
+            lw.close()
+
+    def run_eval(self, *, lambda_sem: float | None = None) -> list[str]:
+        eff_lam = float(lambda_sem) if lambda_sem is not None else self.eval_lambda_sem
+        if eff_lam is not None:
+            self.eval_lambda_sem = eff_lam
+        lw = self._open_log()
+        try:
+            self.eval_modes = run_eval_stage(
+                self.args,
+                self.paths,
+                self.cfg,
+                lw,
+                eval_lambda_sem=eff_lam,
+            )
             return self.eval_modes
         finally:
             lw.close()
@@ -3514,11 +3958,18 @@ class PipelineSession:
         finally:
             lw.close()
 
-    def write_final_results(self) -> dict[str, Any]:
+    def write_final_results(self, *, eval_lambda_sem: float | None = None) -> dict[str, Any]:
+        eff_lam = float(eval_lambda_sem) if eval_lambda_sem is not None else self.eval_lambda_sem
         lw = self._open_log()
         try:
             return write_final_results(
-                self.args, self.paths, self.cfg, self.eval_modes, lw, resumed=self.resumed
+                self.args,
+                self.paths,
+                self.cfg,
+                self.eval_modes,
+                lw,
+                resumed=self.resumed,
+                eval_lambda_sem=eff_lam,
             )
         finally:
             lw.close()

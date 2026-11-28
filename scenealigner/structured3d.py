@@ -35,7 +35,7 @@ PlanParams: TypeAlias = tuple[tuple[float, float], float, tuple[int, int]]
 
 MM_PER_PIXEL = 10.0  # of the drawn floorplan, before it is resized
 CANVAS = 80000  # mm: the drawing covers 40 m around the origin of a scene
-TRAIN_SCENES, TEST_SCENES = range(0, 3000), range(3250, 3500)
+TRAIN_SCENES, VAL_SCENES, TEST_SCENES = range(0, 3000), range(3000, 3250), range(3250, 3500)
 OFF_CANVAS_SCENES = (2119, 2208, 2401)  # train scenes whose floorplans lie (partly) outside the drawing
 
 

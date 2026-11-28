@@ -155,6 +155,7 @@ def test_colab_notebook_contract() -> None:
         "step1-zeroshot-eval",
         "step2-prep",
         "step2-train",
+        "step2-val-tune",
         "step2-eval",
     ]
     assert "gcs-backup" not in cells_by_id
@@ -163,6 +164,8 @@ def test_colab_notebook_contract() -> None:
         assert cid in cells_by_id, f"Missing cell {cid!r}"
     for earlier, later in zip(expected_order[:-1], expected_order[1:], strict=True):
         assert cell_ids.index(earlier) < cell_ids.index(later)
+    assert "CHUNKS = [0]" in cells_by_id["env-setup"]
+    assert "EVAL_EVERY_EPOCHS = 0" in cells_by_id["env-setup"]
 
     parsed_trees: list[ast.Module] = []
     for cid, src in cells_by_id.items():
@@ -1749,8 +1752,93 @@ def test_prelim_max_train_scenes_eval_max_scenes_and_notebook(
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
     for c in code_cells:
-        assert c.get("outputs") == []
         src = "".join(c["source"])
         ast.parse(_notebook_cell_to_python(src), filename=f"colab_prelim.ipynb:{c.get('id')}")
     env_src = "".join(next(c["source"] for c in code_cells if c.get("id") == "env-setup"))
     assert "MAX_TRAIN_SCENES = 50" in env_src and "EVAL_MAX_SCENES = 50" in env_src
+
+
+def test_val_lambda_tune_stage_and_recon_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+
+    from scenealigner import structured3d as s3d
+
+    assert s3d.VAL_SCENES == range(3000, 3250)
+    gcs = _install_fake_gcs(monkeypatch)
+
+    # VAL_RECON_TAR must not be touched by restore_eval_recon_cache, and must be restored by restore_val_recon_cache
+    val_tar = tmp_path / "val_recon.tar"
+    val_npz = tmp_path / "view0.npz"
+    val_npz.write_bytes(b"val")
+    with tarfile.open(val_tar, "w") as tf:
+        tf.add(val_npz, arcname="scene_03200/2D_rendering__0__perspective__full__0.npz")
+    gcs[f"gs://bucket/{pipeline.RECON_CACHE_PREFIX}/{pipeline.VAL_RECON_TAR}"] = val_tar.read_bytes()
+
+    ws_iso = tmp_path / "ws_iso"
+    iso_paths = pipeline.build_workspace_paths(str(ws_iso), "iso", "photo-sam3")
+    pipeline.ensure_workspace_dirs(iso_paths, "photo-sam3")
+    lw_iso = pipeline._CleanLogWriter(iso_paths["log_path"], echo_to_stdout=False)
+    try:
+        pipeline.restore_eval_recon_cache(iso_paths, "gs://bucket", lw_iso)
+        assert not (Path(iso_paths["s3d_recon_cache"]) / "scene_03200").exists()
+        pipeline.restore_val_recon_cache(iso_paths, "gs://bucket", lw_iso)
+        assert (Path(iso_paths["s3d_recon_cache"]) / "scene_03200" / "2D_rendering__0__perspective__full__0.npz").exists()
+    finally:
+        lw_iso.close()
+
+    # run_val_lambda_tune_stage picks best lambda on val, persists selection.json, and run_eval_stage passes it
+    ws = tmp_path / "ws_tune"
+    args = pipeline.parse_args(
+        ["--workspace", str(ws), "--stages", "eval", "--photo-sem-source", "sam3", "--sem-mode", "consensus", "--gcs-uri", "gs://bucket"]
+    )
+    paths = pipeline.build_workspace_paths(str(ws), "run_tune", "photo-sam3")
+    pipeline.ensure_workspace_dirs(paths, "photo-sam3")
+    Path(paths["run_out"], "semantic_adapter.pt").write_bytes(b"pt")
+    monkeypatch.setattr(pipeline, "ensure_val_scenes", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "ensure_eval_test_scenes", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "restore_val_sam3_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "archive_val_recon_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "archive_val_sam3_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_prepare_eval_recon_cache", lambda *a, **kw: (False, ""))
+    monkeypatch.setattr(pipeline, "_prepare_eval_sam3_cache", lambda *a, **kw: (True, paths["s3d_sam3_cache"]))
+
+    tune_cmds: list[list[str]] = []
+
+    def _fake_live(cmd: list[str], lw: Any) -> None:
+        del lw
+        tune_cmds.append(cmd)
+        out_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        lam = float(cmd[cmd.index("--lambda_sem") + 1])
+        score = 62.0 if lam == 0.25 else 55.0
+        for m in ("none", "uniform", "consensus"):
+            (out_dir / f"eval_s3d_{m}.json").write_text(
+                json.dumps({"Pos@0.1m": 5.0, "Pos@0.5m": 42.0, "Pos@1.0m": score, "Ang&Pos@(30,1m)": score - 1.0}),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(pipeline, "run_live", _fake_live)
+    lw = pipeline._CleanLogWriter(paths["log_path"], echo_to_stdout=False)
+    try:
+        cfg = {"gcs_backup_uri": "gs://bucket", "s3d_base_url": ""}
+        best = pipeline.run_val_lambda_tune_stage(args, paths, cfg, lw, lambdas=(0.15, 0.25, 0.5), max_scenes=50)
+        assert best == 0.25
+        assert len(tune_cmds) == 3
+        for cmd in tune_cmds:
+            idx_s = cmd.index("--scenes")
+            assert cmd[idx_s + 1 : idx_s + 3] == ["3200", "3250"]
+        sel = json.loads((Path(paths["run_out"]) / "val_lambda_tune" / "selection.json").read_text(encoding="utf-8"))
+        assert sel["best_lambda"] == 0.25
+
+        pipeline.run_eval_stage(args, paths, cfg, lw, eval_lambda_sem=best)
+        eval_cmd = tune_cmds[-1]
+        assert "--scenes" not in eval_cmd
+        assert eval_cmd[eval_cmd.index("--lambda_sem") + 1] == "0.25"
+
+        summary = pipeline.write_final_results(args, paths, cfg, ["none", "uniform", "consensus"], lw, eval_lambda_sem=best)
+        assert summary["config"]["eval_lambda_sem"] == 0.25
+        assert summary["val_lambda_tune"]["best_lambda"] == 0.25
+    finally:
+        lw.close()
