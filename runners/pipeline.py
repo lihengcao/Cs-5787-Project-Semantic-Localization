@@ -231,6 +231,25 @@ def _chunks_to_scene_ranges(chunks: Sequence[int]) -> list[tuple[int, int]]:
     return [(int(c) * 200, (int(c) + 1) * 200) for c in chunks]
 
 
+def _resolve_train_scene_ranges(args: argparse.Namespace) -> list[tuple[int, int]]:
+    base_ranges = _chunks_to_scene_ranges(_resolve_chunks(args))
+    limit = getattr(args, "max_train_scenes", None)
+    if limit is None:
+        return base_ranges
+    limit_int = int(limit)
+    if limit_int <= 0:
+        raise ValueError(f"--max-train-scenes must be positive, got {limit}")
+    out: list[tuple[int, int]] = []
+    remaining = limit_int
+    for s0, s1 in base_ranges:
+        if remaining <= 0:
+            break
+        take = min(remaining, s1 - s0)
+        out.append((s0, s0 + take))
+        remaining -= take
+    return out
+
+
 def compute_prep_profile(
     photo_sem_source: str = "gt",
     include_rooms: bool = False,
@@ -275,7 +294,10 @@ def build_run_slug(args: argparse.Namespace) -> str:
     parts = ["s3d", prep_profile]
     if "train" in args.stages:
         chunks_slug = format_chunks_slug(_resolve_chunks(args), getattr(args, "all_train_chunks", False))
-        parts.extend([args.sem_mode, chunks_slug, f"ep{args.epochs}"])
+        parts.extend([args.sem_mode, chunks_slug])
+        if getattr(args, "max_train_scenes", None) is not None:
+            parts.append(f"s{int(args.max_train_scenes)}")
+        parts.append(f"ep{args.epochs}")
     elif "eval" in args.stages:
         parts.append("eval")
     else:
@@ -307,6 +329,16 @@ def compute_run_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
         "chunks": chunks if ("train" in args.stages or "prep" in args.stages) else None,
         "eval_checkpoint_dir": args.eval_checkpoint_dir,
         "tag": getattr(args, "tag", None) or None,
+        **(
+            {"max_train_scenes": int(args.max_train_scenes)}
+            if getattr(args, "max_train_scenes", None) is not None
+            else {}
+        ),
+        **(
+            {"eval_max_scenes": int(args.eval_max_scenes)}
+            if getattr(args, "eval_max_scenes", None) is not None
+            else {}
+        ),
         **(
             {
                 "sam3_model": str(getattr(args, "sam3_model", DEFAULT_SAM3_MODEL)),
@@ -950,7 +982,7 @@ def needs_external_s3d_download(
     )
 
     if any(s in args.stages for s in ("prep", "train", "backup")):
-        heal_ranges = None if "backup" in args.stages else _chunks_to_scene_ranges(_resolve_chunks(args))
+        heal_ranges = None if "backup" in args.stages else _resolve_train_scene_ranges(args)
         missing_fp = _missing_floorplan_sem_map(paths["s3d_data"], target_ranges=heal_ranges)
         if missing_fp:
             first_sid = next(iter(missing_fp))
@@ -963,8 +995,8 @@ def needs_external_s3d_download(
 
     if "prep" in args.stages:
         covered = covered_scene_ranges(paths["s3d_data"]) + _gcs_slice_ranges(gcs_uri, prep_profile)
-        for chunk_idx in _resolve_chunks(args):
-            c_start, c_end = chunk_idx * 200, (chunk_idx + 1) * 200
+        for c_start, c_end in _resolve_train_scene_ranges(args):
+            chunk_idx = c_start // 200
             slices = [(s, min(s + args.slice_scenes, c_end)) for s in range(c_start, c_end, args.slice_scenes)]
             pending = [sl for sl in slices if not _ranges_cover(covered, *sl)]
             if not pending:
@@ -1391,6 +1423,10 @@ def preflight_data_sources(
         raise ValueError(f"--eval-every-epochs must be non-negative, got {args.eval_every_epochs}")
     if int(getattr(args, "inter_eval_scenes", 50)) < 0:
         raise ValueError(f"--inter-eval-scenes must be non-negative, got {args.inter_eval_scenes}")
+    if getattr(args, "max_train_scenes", None) is not None and int(args.max_train_scenes) <= 0:
+        raise ValueError(f"--max-train-scenes must be positive, got {args.max_train_scenes}")
+    if getattr(args, "eval_max_scenes", None) is not None and int(args.eval_max_scenes) <= 0:
+        raise ValueError(f"--eval-max-scenes must be positive, got {args.eval_max_scenes}")
 
     if "backup" in args.stages and not cfg["gcs_backup_uri"]:
         raise RuntimeError("The `backup` stage requires GCS_BACKUP_URI (--gcs-uri or .env).")
@@ -1410,17 +1446,15 @@ def preflight_data_sources(
     prep_profile = compute_prep_profile(
         args.photo_sem_source, args.include_rooms, args.structural_photo_semantics
     )
+    train_ranges = _resolve_train_scene_ranges(args)
     if "train" in args.stages and "prep" not in args.stages:
-        chunks = _resolve_chunks(args)
         available = covered_scene_ranges(paths["s3d_data"]) + _gcs_slice_ranges(gcs_uri, prep_profile)
-        missing_chunks = [
-            c
-            for c, (s0, s1) in zip(chunks, _chunks_to_scene_ranges(chunks))
-            if not _ranges_cover(available, s0, s1)
+        missing_ranges = [
+            f"{s0}:{s1}" for s0, s1 in train_ranges if not _ranges_cover(available, s0, s1)
         ]
-        if missing_chunks:
+        if missing_ranges:
             raise RuntimeError(
-                f"Train stage requires prepared slices for chunks {missing_chunks} (profile={prep_profile}), "
+                f"Train stage requires prepared slices for scene ranges {missing_ranges} (profile={prep_profile}), "
                 "but they were not found locally or in GCS. Include `prep` in --stages first."
             )
 
@@ -1429,7 +1463,7 @@ def preflight_data_sources(
         return
 
     if any(s in args.stages for s in ("prep", "train", "backup")):
-        heal_ranges = None if "backup" in args.stages else _chunks_to_scene_ranges(_resolve_chunks(args))
+        heal_ranges = None if "backup" in args.stages else train_ranges
         missing_fp = _missing_floorplan_sem_map(paths["s3d_data"], target_ranges=heal_ranges)
         legacy_sid = _first_unmigrated_legacy_gcs_scene(gcs_uri, prep_profile, target_ranges=heal_ranges)
         heal_sid = next(iter(missing_fp)) if missing_fp else legacy_sid
@@ -1442,8 +1476,8 @@ def preflight_data_sources(
                 )
 
     if "prep" in args.stages and not gcs_uri:
-        for chunk_idx in _resolve_chunks(args):
-            c_start, c_end = chunk_idx * 200, (chunk_idx + 1) * 200
+        for c_start, c_end in train_ranges:
+            chunk_idx = c_start // 200
             slices = [(s, min(s + args.slice_scenes, c_end)) for s in range(c_start, c_end, args.slice_scenes)]
             pending = [sl for sl in slices if not is_slice_covered(paths["s3d_data"], *sl)]
             if not pending:
@@ -2146,6 +2180,78 @@ def is_run_completed(
         return False
 
 
+def summarize_partial_eval_from_gcs(
+    run_id: str,
+    workspace: str,
+    *,
+    max_scenes: int = 50,
+    gcs_uri: str | None = None,
+    no_gcs: bool = False,
+) -> dict[str, dict[str, float]] | None:
+    """Summarize the first max_scenes completed scenes from an eval_progress JSONL (local or GCS)."""
+    if max_scenes <= 0:
+        raise ValueError(f"max_scenes must be positive, got {max_scenes}")
+    ws = os.path.abspath(os.path.expanduser(workspace))
+    run_dir = os.path.join(ws, "runs", run_id)
+    raw_lines: list[str] = []
+    local_candidates = sorted(glob.glob(os.path.join(run_dir, "eval_progress_*.jsonl")))
+    if local_candidates:
+        with open(local_candidates[0], encoding="utf-8") as f:
+            raw_lines = f.read().splitlines()
+    else:
+        eff_gcs = _resolve_gcs_uri(ws, gcs_uri=gcs_uri, no_gcs=no_gcs)
+        if eff_gcs:
+            remote_files = sorted(gcs_ls(f"{eff_gcs}/runs/{run_id}/eval_progress_*.jsonl"))
+            if remote_files:
+                raw_text = _gcs_read_text(remote_files[0])
+                if raw_text:
+                    raw_lines = raw_text.splitlines()
+    if not raw_lines:
+        print(f"[prelim] No eval_progress_*.jsonl found for {run_id}.")
+        return None
+
+    by_scene: dict[int, dict[str, Any]] = {}
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("scene"), int) and isinstance(rec.get("modes"), dict):
+            by_scene[int(rec["scene"])] = rec["modes"]
+
+    selected_scenes = sorted(by_scene)[:max_scenes]
+    if len(selected_scenes) < max_scenes:
+        print(f"[prelim] Found only {len(selected_scenes)}/{max_scenes} scenes for {run_id}; skipping.")
+        return None
+
+    modes = list(by_scene[selected_scenes[0]].keys())
+    metrics: dict[str, dict[str, float]] = {}
+    for mode in modes:
+        t_errs: list[float] = []
+        r_errs: list[float] = []
+        for s in selected_scenes:
+            m_rec = by_scene[s].get(mode)
+            if not isinstance(m_rec, dict):
+                continue
+            t_errs.extend(float(x) for x in m_rec.get("t_errs", []))
+            r_errs.extend(float(x) for x in m_rec.get("r_errs", []))
+        if not t_errs:
+            continue
+        n = len(t_errs)
+        metrics[mode] = {
+            "Pos@0.1m": sum(t < 0.1 for t in t_errs) / n * 100.0,
+            "Pos@0.5m": sum(t < 0.5 for t in t_errs) / n * 100.0,
+            "Pos@1.0m": sum(t < 1.0 for t in t_errs) / n * 100.0,
+            "Ang&Pos@(30,1m)": sum(t < 1.0 and r < 30.0 for t, r in zip(t_errs, r_errs)) / n * 100.0,
+        }
+    print(f"[prelim] {run_id} (first {len(selected_scenes)} scenes: {selected_scenes[0]}..{selected_scenes[-1]}):")
+    print(format_results_table(metrics))
+    return metrics
+
+
 def archive_eval_recon_cache(paths: dict[str, str], gcs_uri: str, log_writer: _CleanLogWriter) -> None:
     if not gcs_uri:
         return
@@ -2218,9 +2324,11 @@ def run_prep_stage(
     prep_profile = compute_prep_profile(
         args.photo_sem_source, args.include_rooms, args.structural_photo_semantics
     )
-    target_ranges = _chunks_to_scene_ranges(chunks)
-    log_writer.log_line(f"=== Stage: prep (profile={prep_profile}, chunks={chunks}, slice_scenes={args.slice_scenes}) ===")
-    if not chunks:
+    target_ranges = _resolve_train_scene_ranges(args)
+    log_writer.log_line(
+        f"=== Stage: prep (profile={prep_profile}, ranges={target_ranges}, slice_scenes={args.slice_scenes}) ==="
+    )
+    if not target_ranges:
         return
     restore_s3d_tars(
         paths,
@@ -2238,8 +2346,8 @@ def run_prep_stage(
         target_ranges=target_ranges,
     )
 
-    for chunk_idx in chunks:
-        c_start, c_end = chunk_idx * 200, (chunk_idx + 1) * 200
+    for c_start, c_end in target_ranges:
+        chunk_idx = c_start // 200
         slices = [(s, min(s + args.slice_scenes, c_end)) for s in range(c_start, c_end, args.slice_scenes)]
         pending = [sl for sl in slices if not is_slice_covered(paths["s3d_data"], *sl)]
         if not pending:
@@ -2327,12 +2435,12 @@ def run_train_stage(
 ) -> None:
     run_id = os.path.basename(paths["run_out"])
     chunks = _resolve_chunks(args)
-    target_ranges = _chunks_to_scene_ranges(chunks)
+    target_ranges = _resolve_train_scene_ranges(args)
     prep_profile = compute_prep_profile(
         args.photo_sem_source, args.include_rooms, args.structural_photo_semantics
     )
     log_writer.log_line(
-        f"=== Stage: train (run={run_id}, profile={prep_profile}, chunks={chunks}, epochs={args.epochs}) ==="
+        f"=== Stage: train (run={run_id}, profile={prep_profile}, ranges={target_ranges}, epochs={args.epochs}) ==="
     )
     restore_s3d_tars(
         paths,
@@ -2342,11 +2450,11 @@ def run_train_stage(
         target_ranges=target_ranges,
     )
     missing_after_restore = [
-        c for c, (s0, s1) in zip(chunks, target_ranges) if not is_slice_covered(paths["s3d_data"], s0, s1)
+        f"{s0}:{s1}" for s0, s1 in target_ranges if not is_slice_covered(paths["s3d_data"], s0, s1)
     ]
     if missing_after_restore:
         raise RuntimeError(
-            f"Prepared slices for chunks {missing_after_restore} are missing locally after GCS restore; run `prep` stage first."
+            f"Prepared slices for scene ranges {missing_after_restore} are missing locally after GCS restore; run `prep` stage first."
         )
     ensure_floorplan_sem(
         args,
@@ -2837,6 +2945,7 @@ def run_eval_stage(
 
     ensure_eval_test_scenes(args, paths, cfg, log_writer)
 
+    eval_max_scenes = getattr(args, "eval_max_scenes", None)
     use_recon_cache, recon_cache_dir = _prepare_eval_recon_cache(args, paths, cfg, log_writer)
     use_sam3_cache, sam3_cache_dir = _prepare_eval_sam3_cache(args, paths, cfg, log_writer)
     eval_cmd = _build_eval_cmd(
@@ -2848,6 +2957,7 @@ def run_eval_stage(
         use_recon_cache=use_recon_cache,
         recon_cache_dir=recon_cache_dir,
         sync_uri=sync_uri,
+        max_scenes=eval_max_scenes,
         use_sam3_cache=use_sam3_cache,
         sam3_cache_dir=sam3_cache_dir,
     )
@@ -2859,7 +2969,13 @@ def run_eval_stage(
         if use_recon_cache and gcs_uri:
             archive_eval_recon_cache(paths, gcs_uri, log_writer)
         if use_sam3_cache and gcs_uri:
-            archive_eval_sam3_cache(args, paths, gcs_uri, log_writer, overwrite=eval_succeeded)
+            archive_eval_sam3_cache(
+                args,
+                paths,
+                gcs_uri,
+                log_writer,
+                overwrite=(eval_succeeded and eval_max_scenes is None),
+            )
     return eval_modes
 
 
@@ -3073,6 +3189,16 @@ def write_final_results(
             ),
             "eval_every_epochs": int(getattr(args, "eval_every_epochs", 1)),
             "inter_eval_scenes": int(getattr(args, "inter_eval_scenes", 50)),
+            **(
+                {"max_train_scenes": int(args.max_train_scenes)}
+                if getattr(args, "max_train_scenes", None) is not None
+                else {}
+            ),
+            **(
+                {"eval_max_scenes": int(args.eval_max_scenes)}
+                if getattr(args, "eval_max_scenes", None) is not None
+                else {}
+            ),
             "gcs_backup_uri": f"{gcs_uri}/runs/{run_id}" if gcs_uri else None,
         },
         "training": {
@@ -3253,6 +3379,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--s3d-base-url", default=None, help="Structured3D archive base URL")
     parser.add_argument("--chunks", type=int, nargs="+", default=[0, 1, 2], help="Structured3D chunks (0..14, skips 8)")
     parser.add_argument("--all-train-chunks", action="store_true", help="prepare/train all Structured3D train chunks (0..14 except 8)")
+    parser.add_argument("--max-train-scenes", type=int, default=None, help="optional cap on total training scenes across selected chunks")
     parser.add_argument("--slice-scenes", type=int, default=50)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--resolutions", type=int, nargs="+", default=[512])
@@ -3267,6 +3394,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--photo-sem-source", choices=PHOTO_SEM_SOURCE_CHOICES, default="gt")
     parser.add_argument("--eval-modes", nargs="+", choices=SEM_MODE_CHOICES, default=None)
     parser.add_argument("--eval-checkpoint-dir", default=None, help="checkpoint dir or HF repo for eval")
+    parser.add_argument("--eval-max-scenes", type=int, default=None, help="optional cap on test scenes evaluated in eval stage")
     parser.add_argument(
         "--eval-every-epochs",
         type=int,
@@ -3418,6 +3546,7 @@ def init_session(
     workspace: str = "/content/scenealigner_ws",
     chunks: Sequence[int] = (0, 1, 2),
     all_train_chunks: bool = False,
+    max_train_scenes: int | None = None,
     slice_scenes: int = 50,
     epochs: int = 10,
     resolutions: Sequence[int] = (512,),
@@ -3437,6 +3566,7 @@ def init_session(
     sam3_score_thr: float = DEFAULT_SAM3_SCORE_THR,
     eval_modes: Sequence[str] | None = None,
     eval_checkpoint_dir: str | None = None,
+    eval_max_scenes: int | None = None,
     eval_every_epochs: int = 1,
     inter_eval_scenes: int = 50,
     gcs_uri: str | None = None,
@@ -3456,6 +3586,8 @@ def init_session(
     argv.extend(["--chunks", *(str(c) for c in chunks)])
     if all_train_chunks:
         argv.append("--all-train-chunks")
+    if max_train_scenes is not None:
+        argv.extend(["--max-train-scenes", str(max_train_scenes)])
     argv.extend(["--slice-scenes", str(slice_scenes), "--epochs", str(epochs)])
     argv.extend(["--resolutions", *(str(r) for r in resolutions)])
     argv.extend(["--min-points", str(min_points), "--save-every", str(save_every)])
@@ -3469,6 +3601,8 @@ def init_session(
         argv.extend(["--eval-modes", *eval_modes])
     if eval_checkpoint_dir:
         argv.extend(["--eval-checkpoint-dir", eval_checkpoint_dir])
+    if eval_max_scenes is not None:
+        argv.extend(["--eval-max-scenes", str(eval_max_scenes)])
     argv.extend(["--eval-every-epochs", str(eval_every_epochs), "--inter-eval-scenes", str(inter_eval_scenes)])
     if include_rooms:
         argv.append("--include-rooms")

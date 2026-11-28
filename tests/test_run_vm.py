@@ -1648,7 +1648,7 @@ def test_sam3_pipeline_profile_preset_gcs_cache_and_checkpoint_resolve(
 
     lw2 = pipeline._CleanLogWriter(paths["log_path"], echo_to_stdout=False)
     try:
-        uploaded: list[Path] = []
+        uploaded = []
         monkeypatch.setattr(pipeline, "gcs_exists", lambda uri: True)
         monkeypatch.setattr(pipeline, "gcs_rm", lambda uri, *, check=False: True)
 
@@ -1680,3 +1680,77 @@ def test_sam3_pipeline_profile_preset_gcs_cache_and_checkpoint_resolve(
         assert len(restored) == 1
     finally:
         lw2.close()
+
+
+def test_prelim_max_train_scenes_eval_max_scenes_and_notebook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args_50 = pipeline.parse_args(
+        ["--chunks", "0", "1", "--max-train-scenes", "50", "--eval-max-scenes", "50", "--no-gcs"]
+    )
+    assert pipeline._resolve_train_scene_ranges(args_50) == [(0, 50)]
+    assert "_s50_" in pipeline.build_run_slug(args_50)
+
+    args_250 = pipeline.parse_args(["--chunks", "0", "1", "--max-train-scenes", "250", "--no-gcs"])
+    assert pipeline._resolve_train_scene_ranges(args_250) == [(0, 200), (200, 250)]
+
+    with pytest.raises(ValueError):
+        pipeline._resolve_train_scene_ranges(pipeline.parse_args(["--max-train-scenes", "0", "--no-gcs"]))
+
+    # run_eval_stage passes --max_scenes 50 and overwrite=False to archive_eval_sam3_cache
+    args_ev = pipeline.parse_args(
+        ["--stages", "eval", "--photo-sem-source", "sam3", "--eval-max-scenes", "50", "--no-gcs"]
+    )
+    paths_ev = pipeline.build_workspace_paths(str(tmp_path), "prelim_ev", "photo-sam3")
+    Path(paths_ev["run_out"]).mkdir(parents=True, exist_ok=True)
+    Path(paths_ev["run_out"], "semantic_adapter.pt").write_bytes(b"pt")
+    seen_cmds: list[list[str]] = []
+    seen_overwrite: list[bool] = []
+    monkeypatch.setattr(pipeline, "ensure_eval_test_scenes", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_prepare_eval_recon_cache", lambda *a, **kw: (False, ""))
+    monkeypatch.setattr(pipeline, "_prepare_eval_sam3_cache", lambda *a, **kw: (True, paths_ev["s3d_sam3_cache"]))
+    monkeypatch.setattr(pipeline, "run_live", lambda cmd, lw: seen_cmds.append(cmd))
+    monkeypatch.setattr(
+        pipeline,
+        "archive_eval_sam3_cache",
+        lambda *a, overwrite=False, **kw: seen_overwrite.append(overwrite),
+    )
+    lw = pipeline._CleanLogWriter(paths_ev["log_path"], echo_to_stdout=False)
+    try:
+        pipeline.run_eval_stage(args_ev, paths_ev, {"gcs_backup_uri": "gs://bucket", "s3d_base_url": ""}, lw)
+    finally:
+        lw.close()
+    assert "--max_scenes" in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index("--max_scenes") + 1] == "50"
+    assert seen_overwrite == [False]
+
+    # summarize_partial_eval_from_gcs summarizes first max_scenes cleanly
+    p_run = tmp_path / "runs" / "step1_run"
+    p_run.mkdir(parents=True)
+    rows = [
+        json.dumps(
+            {
+                "scene": 3250 + i,
+                "modes": {
+                    "none": {"t_errs": [0.2], "r_errs": [10.0], "failed": 0},
+                    "consensus": {"t_errs": [0.05], "r_errs": [5.0], "failed": 0},
+                },
+            }
+        )
+        for i in range(55)
+    ]
+    (p_run / "eval_progress_none_consensus.jsonl").write_text("\n".join(rows) + "\n")
+    summary = pipeline.summarize_partial_eval_from_gcs("step1_run", str(tmp_path), max_scenes=50, no_gcs=True)
+    assert summary is not None
+    assert summary["none"]["Pos@0.5m"] == 100.0 and summary["consensus"]["Pos@0.1m"] == 100.0
+
+    # colab_prelim.ipynb contract check
+    nb_path = REPO_ROOT / "runners" / "colab_prelim.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    for c in code_cells:
+        assert c.get("outputs") == []
+        src = "".join(c["source"])
+        ast.parse(_notebook_cell_to_python(src), filename=f"colab_prelim.ipynb:{c.get('id')}")
+    env_src = "".join(next(c["source"] for c in code_cells if c.get("id") == "env-setup"))
+    assert "MAX_TRAIN_SCENES = 50" in env_src and "EVAL_MAX_SCENES = 50" in env_src
