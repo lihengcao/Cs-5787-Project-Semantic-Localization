@@ -24,6 +24,16 @@ from scenealigner.inference import (S3D_MODEL_REPO, AlignmentFailureError, PoseA
                                    SemanticMapInput, SemMode, align_to_floorplan, load_model, load_semantic_adapter,
                                    reconstruct_projection_geometry)
 from scenealigner.preprocess import ReconstructionDict, load_models, reconstruct
+from scenealigner.sam3 import (
+    DEFAULT_SAM3_MODEL,
+    DEFAULT_SAM3_SCORE_THR,
+    Sam3Segmenter,
+    combine_recon_and_photo_conf,
+    load_view_sam3_semantics,
+    resolve_sam3_concepts,
+    sam3_cache_preset_key,
+    view_sam3_cache_prefix,
+)
 from scenealigner.semantics import DEFAULT_CLIP_MODEL, ClipTextEncoder
 
 
@@ -212,7 +222,11 @@ def main() -> None:
         default=None,
         help="evaluate multiple semantic modes in a single pass sharing Pi3 reconstructions",
     )
-    parser.add_argument("--photo_sem_source", choices=["gt", "none"], default="gt")
+    parser.add_argument("--photo_sem_source", choices=["gt", "sam3", "none"], default="gt")
+    parser.add_argument("--sam3_model", default=DEFAULT_SAM3_MODEL, help="HuggingFace SAM 3 model ID")
+    parser.add_argument("--sam3_score_thr", type=float, default=DEFAULT_SAM3_SCORE_THR, help="SAM 3 score threshold")
+    parser.add_argument("--sam3_cache", default=None, help="optional directory for cached 2D SAM 3 masks")
+    parser.add_argument("--sam3_concepts", nargs="+", default=None, help="optional custom SAM 3 text concept list")
     parser.add_argument(
         "--semantic_adapter",
         default=None,
@@ -248,6 +262,8 @@ def main() -> None:
         raise ValueError(f"--sync_every_scenes must be positive, got {args.sync_every_scenes}")
     if args.max_scenes is not None and args.max_scenes <= 0:
         raise ValueError(f"--max_scenes must be positive, got {args.max_scenes}")
+    if not (0.0 <= args.sam3_score_thr <= 1.0):
+        raise ValueError(f"--sam3_score_thr must lie in [0, 1], got {args.sam3_score_thr}")
 
     modes: list[SemMode] = list(dict.fromkeys(args.sem_modes or [args.sem_mode]))
     if args.output_dir:
@@ -316,6 +332,20 @@ def main() -> None:
         done_scenes, results_by_mode = set(), {m: {"t_errs": [], "r_errs": [], "failed": 0} for m in pending_modes}
 
     allowed = s3d.STRUCTURAL_PHOTO_LABELS if args.structural_photo_semantics else None
+    sam3_concepts = resolve_sam3_concepts(
+        structural_only=args.structural_photo_semantics,
+        concepts=args.sam3_concepts,
+    )
+    sam3_preset = sam3_cache_preset_key(
+        sam3_concepts, model_name=args.sam3_model, score_thr=args.sam3_score_thr
+    )
+    sam3_segmenter: Sam3Segmenter | None = None
+
+    def _get_sam3_segmenter() -> Sam3Segmenter:
+        nonlocal sam3_segmenter
+        if sam3_segmenter is None:
+            sam3_segmenter = Sam3Segmenter(model_name=args.sam3_model, score_thr=args.sam3_score_thr)
+        return sam3_segmenter
     progress_mode = "a" if args.resume else "w"
     scenes_since_sync = 0
     desc = f"eval s3d ({len(eval_scenes)} scenes)" if args.max_scenes is not None else "eval s3d"
@@ -363,12 +393,29 @@ def main() -> None:
                     photo_sem: SemanticMapInput | None = None
                     if any_semantics:
                         assert text_encoder is not None
-                        p_idx, p_palette, _ = s3d.load_view_gt_semantics(
-                            view_dir, text_encoder=text_encoder, allowed_labels=allowed
-                        )
-                        if p_idx.ndim == 2 and recon["conf"].ndim == 3:
+                        if args.photo_sem_source == "sam3":
+                            sam3_prefix = (
+                                view_sam3_cache_prefix(args.sam3_cache, int(scene), scene_dir, view_dir, sam3_preset)
+                                if args.sam3_cache
+                                else None
+                            )
+                            p_idx, p_palette, p_conf, _ = load_view_sam3_semantics(
+                                view_dir,
+                                sam3_segmenter,
+                                text_encoder,
+                                concepts=sam3_concepts,
+                                cache_prefix=sam3_prefix,
+                                segmenter_factory=_get_sam3_segmenter,
+                            )
+                            conf_grid = combine_recon_and_photo_conf(recon["conf"], p_conf)
+                        else:
+                            p_idx, p_palette, _ = s3d.load_view_gt_semantics(
+                                view_dir, text_encoder=text_encoder, allowed_labels=allowed
+                            )
+                            conf_grid = recon["conf"]
+                        if p_idx.ndim == 2 and conf_grid.ndim == 3:
                             p_idx = p_idx[None, ...]
-                        photo_sem = (p_idx, p_palette, recon["conf"])
+                        photo_sem = (p_idx, p_palette, conf_grid)
 
                     for sem_mode in pending_modes:
                         seed = _view_seed(int(scene), vi)

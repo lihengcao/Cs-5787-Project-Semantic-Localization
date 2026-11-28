@@ -22,6 +22,16 @@ from scenealigner import structured3d as s3d
 from scenealigner.evaluation import process_gt_correspondences
 from scenealigner.inference import reconstruct_projection_geometry
 from scenealigner.preprocess import load_models, reconstruct
+from scenealigner.sam3 import (
+    DEFAULT_SAM3_MODEL,
+    DEFAULT_SAM3_SCORE_THR,
+    Sam3Segmenter,
+    combine_recon_and_photo_conf,
+    load_view_sam3_semantics,
+    resolve_sam3_concepts,
+    sam3_cache_preset_key,
+    view_sam3_cache_prefix,
+)
 from scenealigner.semantics import (
     DEFAULT_CLIP_MODEL,
     ClipTextEncoder,
@@ -94,17 +104,7 @@ def _combine_conf_grid(
     photo_conf: NDArray[np.floating[Any]] | None,
 ) -> NDArray[np.float32]:
     """Combine Pi3 reconstruction confidence with optional 2D photo mask confidence."""
-    r_conf = np.asarray(recon_conf, dtype=np.float32)
-    r_conf = np.where(np.isfinite(r_conf) & (r_conf > 0.0), r_conf, np.float32(0.0))
-    if photo_conf is None:
-        return r_conf
-    p_conf = np.asarray(photo_conf, dtype=np.float32)
-    if p_conf.ndim == 2 and r_conf.ndim == 3:
-        p_conf = p_conf[None, ...]
-    if p_conf.shape != r_conf.shape:
-        raise ValueError(f"photo_conf shape {p_conf.shape} must match recon conf shape {r_conf.shape}")
-    p_conf = np.where(np.isfinite(p_conf) & (p_conf > 0.0), p_conf, np.float32(0.0))
-    return (r_conf * p_conf).astype(np.float32, copy=False)
+    return combine_recon_and_photo_conf(recon_conf, photo_conf)
 
 
 def project_depth_semantics(
@@ -232,10 +232,17 @@ def main() -> None:
     parser.add_argument("--no_semantics", action="store_true", help="skip all semantic map generation (floorplan + photo)")
     parser.add_argument("--include_rooms", action="store_true", help="include room-type labels in floorplan semantics")
     parser.add_argument("--clip_model", default=DEFAULT_CLIP_MODEL, help="HuggingFace CLIP model ID for text palette encoding")
-    parser.add_argument("--photo_sem_source", choices=["gt", "none"], default="gt", help="2D photo semantic source")
-    parser.add_argument("--structural_photo_semantics", action="store_true", help="restrict photo GT semantics to wall/door/window")
+    parser.add_argument("--photo_sem_source", choices=["gt", "sam3", "none"], default="gt", help="2D photo semantic source")
+    parser.add_argument("--structural_photo_semantics", action="store_true", help="restrict photo semantics to wall/door/window")
+    parser.add_argument("--sam3_model", default=DEFAULT_SAM3_MODEL, help="HuggingFace SAM 3 model ID")
+    parser.add_argument("--sam3_score_thr", type=float, default=DEFAULT_SAM3_SCORE_THR, help="SAM 3 score threshold")
+    parser.add_argument("--sam3_cache", default=None, help="optional directory for cached 2D SAM 3 masks")
+    parser.add_argument("--sam3_concepts", nargs="+", default=None, help="optional custom SAM 3 text concept list")
     parser.add_argument("--resume", action="store_true", help="skip completed slice CSVs and resume from per-scene .jsonl.part")
     args = parser.parse_args()
+
+    if not (0.0 <= args.sam3_score_thr <= 1.0):
+        raise ValueError(f"--sam3_score_thr must lie in [0, 1], got {args.sam3_score_thr}")
 
     out_csv = os.path.join(args.output, f"scenes_{args.scenes[0]}_{args.scenes[1]}.csv")
     part_path = f"{out_csv}.jsonl.part"
@@ -246,6 +253,20 @@ def main() -> None:
     export_floorplan_sem = not args.no_semantics
     export_photo_sem = (not args.no_semantics) and (args.photo_sem_source != "none")
     allowed_photo_labels = s3d.STRUCTURAL_PHOTO_LABELS if args.structural_photo_semantics else None
+    sam3_concepts = resolve_sam3_concepts(
+        structural_only=args.structural_photo_semantics,
+        concepts=args.sam3_concepts,
+    )
+    sam3_preset = sam3_cache_preset_key(
+        sam3_concepts, model_name=args.sam3_model, score_thr=args.sam3_score_thr
+    )
+    sam3_segmenter: Sam3Segmenter | None = None
+
+    def _get_sam3_segmenter() -> Sam3Segmenter:
+        nonlocal sam3_segmenter
+        if sam3_segmenter is None:
+            sam3_segmenter = Sam3Segmenter(model_name=args.sam3_model, score_thr=args.sam3_score_thr)
+        return sam3_segmenter
 
     recon_model, geocalib = load_models(recon_model="pi3-original")
     text_encoder = None if args.no_semantics else ClipTextEncoder(model_name=args.clip_model)
@@ -291,11 +312,28 @@ def main() -> None:
                     recon = reconstruct([os.path.join(view_dir, "rgb_rawlight.png")], recon_model, geocalib)
                     samples = {"depth": depth_sample(world_points, plan_xy, plan_gray), "pi3": pi3_sample(recon, plan_xy, plan_gray)}
 
-                    view_sem_args: tuple[NDArray[np.uint8], NDArray[np.float16], list[str]] | None = None
+                    view_sem_args: tuple[NDArray[np.uint8], NDArray[np.float16], NDArray[np.float32] | None, list[str]] | None = None
                     if export_photo_sem and any(len(sample[1]) >= MIN_CORRESPONDENCES for sample in samples.values()):
-                        view_sem_args = s3d.load_view_gt_semantics(
-                            view_dir, text_encoder=text_encoder, allowed_labels=allowed_photo_labels
-                        )
+                        if args.photo_sem_source == "sam3":
+                            assert text_encoder is not None
+                            sam3_prefix = (
+                                view_sam3_cache_prefix(args.sam3_cache, int(scene), scene_dir, view_dir, sam3_preset)
+                                if args.sam3_cache
+                                else None
+                            )
+                            view_sem_args = load_view_sam3_semantics(
+                                view_dir,
+                                sam3_segmenter,
+                                text_encoder,
+                                concepts=sam3_concepts,
+                                cache_prefix=sam3_prefix,
+                                segmenter_factory=_get_sam3_segmenter,
+                            )
+                        else:
+                            gt_idx, gt_pal, gt_lbls = s3d.load_view_gt_semantics(
+                                view_dir, text_encoder=text_encoder, allowed_labels=allowed_photo_labels
+                            )
+                            view_sem_args = (gt_idx, gt_pal, None, gt_lbls)
 
                     room_id, position_id = view_dir.split(os.sep)[-4], view_dir.split(os.sep)[-1]
                     for source, sample in samples.items():
@@ -310,11 +348,15 @@ def main() -> None:
                         if sem_prefix is not None:
                             row["floorplan_sem"] = sem_prefix
                         if view_sem_args is not None:
-                            v_idx, v_pal, v_lbls = view_sem_args
+                            v_idx, v_pal, v_conf, v_lbls = view_sem_args
                             if source == "depth":
-                                d_idx, d_rel, d_pal, d_lbls = project_depth_semantics(world_points, v_idx, v_pal, v_lbls)
+                                d_idx, d_rel, d_pal, d_lbls = project_depth_semantics(
+                                    world_points, v_idx, v_pal, v_lbls, photo_conf=v_conf
+                                )
                             else:
-                                d_idx, d_rel, d_pal, d_lbls = project_pi3_semantics(recon, v_idx, v_pal, v_lbls)
+                                d_idx, d_rel, d_pal, d_lbls = project_pi3_semantics(
+                                    recon, v_idx, v_pal, v_lbls, photo_conf=v_conf
+                                )
                             sem_name = os.path.join(f"{source}_sem", scene_id, f"{room_id}_{position_id}")
                             save_semantic_map(os.path.join(args.output, sem_name), d_idx, d_pal, sem_rel=d_rel, labels=d_lbls)
                             row["density_sem"] = sem_name
