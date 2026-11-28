@@ -24,8 +24,9 @@ SceneAligner matches DINOv3 features of a top-down density map (from the 3D reco
 | Path | Purpose |
 |---|---|
 | `scenealigner/semantics.py` | CLIP text encoder, compact semantic-map I/O, patch pooling, and multi-view top-down consensus with reliability |
-| `runners/` (`pipeline.py`, `run_vm.py`, `setup_vm.sh`, `sync.sh`, `colab.ipynb`) | Resumable prep → train → eval runner for a GPU VM or Colab, with optional GCS backup |
-| `tests/` | 67 unit tests (semantics, fusion, training resume, runner), run with `pytest` |
+| `scenealigner/sam3.py` | Open-vocabulary SAM 3 concept segmenter (`facebook/sam3`, cached vision features) and compact 2D mask disk cache |
+| `runners/` (`pipeline.py`, `run_vm.py`, `setup_vm.sh`, `sync.sh`, `colab.ipynb`) | Resumable prep → train → eval runner for a GPU VM or Colab (Step 1 zero-shot + Step 2 fine-tune), with optional GCS backup |
+| `tests/` | 75 unit tests (semantics, SAM 3, fusion, training resume, runner), run with `pytest` |
 | `pyproject.toml` | pytest and pyright config |
 
 **Modified files**
@@ -36,9 +37,9 @@ SceneAligner matches DINOv3 features of a top-down density map (from the 3D reco
 | `scenealigner/training.py` | Dataset loads and rotates/crops semantic maps with the images; collate pools them to patches; adds `semantic_contrastive_loss`; fused logits in the feature-matching loss |
 | `scenealigner/structured3d.py` | `render_semantic_floorplan`, `load_semantic_floorplan`, `load_view_gt_semantics` (NYU40 labels → CLIP palette), colorized semantic floorplans |
 | `train.py` | New flags `--sem_mode --lambda_sem --alpha_sem --sem_dim --init_lora --freeze_lora` (train only the adapter), `--resume --save_every --scene_ranges --stop_after_epoch --sync_gcs_uri` |
-| `prepare_s3d.py` | Also writes floorplan, photo and consensus-density semantic maps; `--no_semantics --include_rooms --photo_sem_source --structural_photo_semantics --clip_model --resume` |
-| `evaluate_s3d.py` | `--sem_mode/--sem_modes` (several modes in one pass, shared reconstructions), `--semantic_adapter --lambda_sem --recon_cache --output_dir --resume --max_scenes`, GCS sync |
-| `requirements.txt`, `.gitignore` | Adds `transformers` (CLIP); ignores `notes/` and `.pytest_cache/` |
+| `prepare_s3d.py` | Also writes floorplan, photo (`gt` or `sam3`) and consensus-density semantic maps; `--no_semantics --include_rooms --photo_sem_source --structural_photo_semantics --sam3_model --sam3_score_thr --sam3_cache --clip_model --resume` |
+| `evaluate_s3d.py` | `--sem_mode/--sem_modes` (several modes in one pass, shared reconstructions), `--photo_sem_source gt|sam3|none`, `--sam3_cache`, `--semantic_adapter --lambda_sem --recon_cache --output_dir --resume --max_scenes`, GCS sync |
+| `requirements.txt`, `.gitignore` | Adds `transformers` (CLIP + SAM 3) and `accelerate`; ignores `notes/` and `.pytest_cache/` |
 | `demo.py`, `evaluate_c3.py`, `prepare_c3.py`, `scenealigner/{preprocess,evaluation,viewer,visualization}.py` | Type annotations only (no behavior change) |
 
 With `--sem_mode none` (the default) the code reproduces the original method; C3 evaluation and training are unchanged.
@@ -48,10 +49,10 @@ With `--sem_mode none` (the default) the code reproduces the original method; C3
 Install as below, then verify with `python -m pytest -q` (no GPU or data needed). Our semantic experiments use [Structured3D](https://structured3d-dataset.org/) (train scenes 0–2999, test 3250–3499), extracted to `<S3D>/scene_*`.
 
 ```bash
-# 1. Training data incl. semantic maps and reliabilities
+# 1. Training data incl. semantic maps and reliabilities (pass --photo_sem_source sam3 --sam3_cache <cache> for SAM 3)
 python prepare_s3d.py --s3d_root <S3D> --output <s3d_data>
 
-# 2. Train the semantic adapter on top of the frozen Structured3D LoRA (use --sem_mode uniform for the ablation) the command trains the semantic adapter on top of the authors’ released, frozen Structured3D LoRA. The adapter is what we add.
+# 2. Train the semantic adapter on top of the frozen released Structured3D LoRA (use --sem_mode uniform for the ablation)
 python train.py --data <s3d_data> --output <run> --init_lora jhcho99/SceneAligner/structured3d --freeze_lora \
   --sem_mode consensus --lambda_sem 0.5 --alpha_sem 0.2 --epochs 10 --resolutions 512 --min_points 1000 --resume
 
@@ -60,22 +61,32 @@ python evaluate_s3d.py --s3d_root <S3D> --checkpoint_dir <run> --sem_modes none 
   --recon_cache <recon_cache> --output_dir <eval_out>          # results: <eval_out>/eval_s3d_<mode>.json
 ```
 
-Or run everything with the runner (needs `S3D_BASE_URL` in `.env`; `runners/colab.ipynb` does the same on Colab):
+Or run everything with the runner (needs `S3D_BASE_URL` in `.env`, plus `HF_TOKEN` with `facebook/sam3` access for `--photo-sem-source sam3`; `runners/colab.ipynb` runs Step 1 zero-shot eval + Step 2 SAM 3 fine-tune/eval together):
 
 ```bash
-python runners/run_vm.py --stages prep train eval --chunks 0 1 2 --epochs 10 --sem-mode consensus --no-gcs
+python runners/run_vm.py --stages prep train eval --chunks 0 1 2 --photo-sem-source sam3 --epochs 10 --sem-mode consensus --no-gcs
 python runners/run_vm.py --stages smoke      # pytest + demo
 ```
 
+## Milestone Results (Structured3D, GT Oracle, 250 test scenes / 6,405 views)
+
+Trained `SemanticAdapter` for 10 epochs on chunks `0..2` (600 scenes) atop the frozen released Structured3D LoRA:
+
+| Method | Pos@0.1m | Pos@0.5m | Pos@1.0m | Ang&Pos@(30,1m) |
+|---|---|---|---|---|
+| `none` (released base SceneAligner) | 4.36 | 43.93 | 59.66 | 58.05 |
+| `uniform` (+GT semantics, unweighted) | **5.32** | **46.84** | **61.48** | **59.88** |
+| `consensus` (+GT semantics, reliability-gated) | 4.73 | 45.90 | 61.25 | 59.67 |
+| SemRayLoc (ICCV 2025, predicted semantics) | 5.7 | 45.5 | 58.8 | 57.5 |
 
 ## Roadmap
 
 - [x] Implement Structured3D semantic floorplans, CLIP category embeddings, reliability-aware semantic projection, adaptive fusion, semantic adapter training, and `none/uniform/consensus` evaluation.
 - [x] Implement and unit-test multi-view semantic aggregation and consensus reliability estimation.
-- [ ] Integrate and evaluate multi-view semantic consensus in the end-to-end localization pipeline, comparing single-view and multi-view reliability.
-- [ ] Replace ground-truth photo semantics with SAM3-based semantic predictions and CLIP embeddings (`--photo_sem_source` currently supports `gt`/`none`).
-- [ ] Extend semantic annotations and localization evaluation to C3, including annotation propagation and manual validation.
-- [ ] Compare against SemRayLoc and evaluate correspondence accuracy using PCK/RMSE.
+- [x] Replace ground-truth photo semantics with SAM 3-based open-vocabulary predictions and CLIP embeddings (`--photo_sem_source sam3`, `--sam3_cache`).
+- [ ] Run and evaluate SAM 3 Step 1 (zero-shot GT adapter) and Step 2 (SAM 3 fine-tune + 250-scene eval).
+- [ ] Integrate and evaluate multi-view semantic consensus (`S > 1`) in the end-to-end localization pipeline, comparing single-view and multi-view reliability.
+- [ ] Extend semantic annotations and localization evaluation to C3, including annotation propagation and manual validation (plus PCK/RMSE).
 
 ---
 
